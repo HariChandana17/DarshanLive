@@ -1,0 +1,6 @@
+{
+  "name": "Darshan Live",
+  "description": "Live family puja streaming with high-quality video and real-time chat from anywhere.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
