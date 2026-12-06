@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 
 dotenv.config();
@@ -13,9 +13,14 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const HOST_COOKIE_NAME = 'darshan_host_session';
+const HOST_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 type Role = 'host' | 'viewer';
 type ReactionKind = 'namaste' | 'diya' | 'flower' | 'heart';
+type VideoQuality = '480p' | '720p' | '1080p';
+type ViewerQuality = 'auto' | VideoQuality;
 
 interface ChatMessage {
   id: string;
@@ -30,6 +35,7 @@ interface ViewerEntry {
   id: string;
   name: string;
   ws: WebSocket;
+  preferredQuality: ViewerQuality;
 }
 
 interface RoomState {
@@ -38,12 +44,16 @@ interface RoomState {
   hostName: string;
   hostId: string | null;
   hostWs: WebSocket | null;
+  hostPinHash: string | null;
+  activeHostTokenId: string | null;
+  hostQuality: VideoQuality;
   isLive: boolean;
   hostMicMuted: boolean;
   startedAt: number | null;
   viewers: Map<string, ViewerEntry>;
   chatHistory: ChatMessage[];
   cleanupTimer: ReturnType<typeof setTimeout> | null;
+  hostGraceTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ClientMeta {
@@ -55,8 +65,18 @@ interface ClientMeta {
   isAlive: boolean;
 }
 
+interface HostCookiePayload {
+  roomId: string;
+  hostTokenId: string;
+  hostName: string;
+  title: string;
+  quality: VideoQuality;
+  exp: number;
+}
+
 const rooms = new Map<string, RoomState>();
 const clientMetaMap = new Map<WebSocket, ClientMeta>();
+const wsHostSessionMap = new Map<WebSocket, HostCookiePayload | null>();
 
 const DEFAULT_ICE_SERVERS: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -95,6 +115,139 @@ function sanitizeText(raw: unknown, maxLen: number): string {
   return raw.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
 }
 
+function sanitizeQuality(raw: unknown): VideoQuality {
+  if (raw === '480p' || raw === '720p' || raw === '1080p') return raw;
+  return '720p';
+}
+
+function sanitizeViewerQuality(raw: unknown): ViewerQuality {
+  if (raw === 'auto' || raw === '480p' || raw === '720p' || raw === '1080p') return raw;
+  return 'auto';
+}
+
+function hashPin(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPin(pin: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hexHash] = parts;
+  try {
+    const expectedBuf = Buffer.from(hexHash, 'hex');
+    const actualBuf = crypto.scryptSync(pin, salt, 32);
+    if (expectedBuf.length !== actualBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, actualBuf);
+  } catch {
+    return false;
+  }
+}
+
+function signHostCookie(payload: HostCookiePayload): string {
+  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyHostCookieToken(token: string | undefined): HostCookiePayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const data = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(data).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as HostCookiePayload;
+    if (!parsed || typeof parsed.roomId !== 'string' || typeof parsed.hostTokenId !== 'string') {
+      return null;
+    }
+    if (typeof parsed.exp !== 'number' || parsed.exp < Date.now()) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function isTrustedOrigin(req: Request): boolean {
+  const origin = req.headers.origin;
+  const expectedHost = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (origin && expectedHost) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host === expectedHost.split(',')[0].trim()) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+  return req.headers['x-requested-with'] === 'DarshanLive' || !origin;
+}
+
+function setHostCookieHeader(req: Request, res: Response, tokenValue: string) {
+  const isSecureContext =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    req.hostname === 'localhost' ||
+    req.hostname === '127.0.0.1';
+
+  const parts = [
+    `${HOST_COOKIE_NAME}=${encodeURIComponent(tokenValue)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${Math.floor(HOST_SESSION_TTL_MS / 1000)}`,
+  ];
+  if (isSecureContext) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearHostCookieHeader(req: Request, res: Response) {
+  const isSecureContext =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    req.hostname === 'localhost' ||
+    req.hostname === '127.0.0.1';
+
+  const parts = [`${HOST_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isSecureContext) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 function getOrCreateRoom(roomId: string): RoomState {
   let room = rooms.get(roomId);
   if (!room) {
@@ -104,12 +257,16 @@ function getOrCreateRoom(roomId: string): RoomState {
       hostName: 'Family Host',
       hostId: null,
       hostWs: null,
+      hostPinHash: null,
+      activeHostTokenId: null,
+      hostQuality: '720p',
       isLive: false,
       hostMicMuted: false,
       startedAt: null,
       viewers: new Map(),
       chatHistory: [],
       cleanupTimer: null,
+      hostGraceTimer: null,
     };
     rooms.set(roomId, room);
   }
@@ -126,6 +283,8 @@ function getPublicRoomSummary(room: RoomState) {
     title: room.title,
     hostName: room.hostName,
     hostConnected: Boolean(room.hostWs && room.hostWs.readyState === WebSocket.OPEN),
+    hasPin: Boolean(room.hostPinHash),
+    hostQuality: room.hostQuality,
     isLive: room.isLive,
     hostMicMuted: room.hostMicMuted,
     startedAt: room.startedAt,
@@ -161,7 +320,7 @@ function scheduleCleanupIfEmpty(room: RoomState) {
     if (!stillHasHost && current.viewers.size === 0) {
       rooms.delete(room.id);
     }
-  }, 5 * 60 * 1000);
+  }, 15 * 60 * 1000);
 }
 
 function handleDisconnect(ws: WebSocket) {
@@ -175,9 +334,21 @@ function handleDisconnect(ws: WebSocket) {
   if (meta.role === 'host' && room.hostWs === ws) {
     room.hostWs = null;
     room.hostId = null;
-    room.isLive = false;
-    room.startedAt = null;
-    broadcastRoom(room, { type: 'room:state', state: getPublicRoomSummary(room) });
+
+    if (room.isLive) {
+      // Keep live state briefly so an accidental refresh restores seamlessly
+      if (room.hostGraceTimer) clearTimeout(room.hostGraceTimer);
+      room.hostGraceTimer = setTimeout(() => {
+        const current = rooms.get(meta.roomId);
+        if (!current || (current.hostWs && current.hostWs.readyState === WebSocket.OPEN)) return;
+        current.isLive = false;
+        current.startedAt = null;
+        broadcastRoom(current, { type: 'room:state', state: getPublicRoomSummary(current) });
+        scheduleCleanupIfEmpty(current);
+      }, 10000);
+    } else {
+      broadcastRoom(room, { type: 'room:state', state: getPublicRoomSummary(room) });
+    }
   } else if (meta.role === 'viewer') {
     room.viewers.delete(meta.clientId);
     if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
@@ -191,6 +362,7 @@ function handleDisconnect(ws: WebSocket) {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
@@ -213,6 +385,116 @@ async function startServer() {
       return;
     }
     res.json({ exists: true, ...getPublicRoomSummary(room) });
+  });
+
+  app.get('/api/host/session', (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const payload = verifyHostCookieToken(cookies[HOST_COOKIE_NAME]);
+    if (!payload) {
+      res.json({ authenticated: false });
+      return;
+    }
+    const existingRoom = rooms.get(payload.roomId);
+    if (existingRoom && existingRoom.activeHostTokenId && existingRoom.activeHostTokenId !== payload.hostTokenId) {
+      res.json({ authenticated: false });
+      return;
+    }
+    res.json({
+      authenticated: true,
+      session: {
+        roomId: payload.roomId,
+        hostName: payload.hostName,
+        title: payload.title,
+        quality: payload.quality,
+        hasPin: Boolean(existingRoom?.hostPinHash),
+      },
+    });
+  });
+
+  app.post('/api/host/session', (req, res) => {
+    if (!isTrustedOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+
+    const roomId = sanitizeRoomId(req.body?.roomId);
+    const hostName = sanitizeText(req.body?.name, 40) || 'Family Host';
+    const title = sanitizeText(req.body?.title, 80) || 'Family Puja & Aarti';
+    const pin = sanitizeText(req.body?.pin, 20);
+    const quality = sanitizeQuality(req.body?.quality);
+
+    if (!roomId) {
+      res.status(400).json({ error: 'Please enter a valid room code (at least 3 letters or numbers).' });
+      return;
+    }
+
+    const cookies = parseCookies(req.headers.cookie);
+    const existingCookie = verifyHostCookieToken(cookies[HOST_COOKIE_NAME]);
+    const room = getOrCreateRoom(roomId);
+
+    const cookieOwnsRoom =
+      Boolean(existingCookie && existingCookie.roomId === roomId) &&
+      (!room.activeHostTokenId || existingCookie?.hostTokenId === room.activeHostTokenId);
+
+    if (!cookieOwnsRoom) {
+      if (room.hostPinHash) {
+        if (!pin || !verifyPin(pin, room.hostPinHash)) {
+          res.status(401).json({
+            error: 'This room is protected by a Host PIN. Enter the matching PIN or choose another room code.',
+          });
+          return;
+        }
+      } else if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+        res.status(409).json({
+          error: 'Another host is currently using this room without a PIN. Choose a different room code.',
+        });
+        return;
+      }
+    }
+
+    if (pin && (!room.hostPinHash || cookieOwnsRoom)) {
+      if (pin.length < 4) {
+        res.status(400).json({ error: 'Host PIN must be at least 4 characters.' });
+        return;
+      }
+      room.hostPinHash = hashPin(pin);
+    }
+
+    const hostTokenId = cookieOwnsRoom && existingCookie ? existingCookie.hostTokenId : crypto.randomUUID();
+    room.activeHostTokenId = hostTokenId;
+    room.hostName = hostName;
+    room.title = title;
+    room.hostQuality = quality;
+
+    const cookiePayload: HostCookiePayload = {
+      roomId,
+      hostTokenId,
+      hostName,
+      title,
+      quality,
+      exp: Date.now() + HOST_SESSION_TTL_MS,
+    };
+    setHostCookieHeader(req, res, signHostCookie(cookiePayload));
+
+    res.json({
+      ok: true,
+      session: {
+        roomId,
+        hostName,
+        title,
+        quality,
+        hasPin: Boolean(room.hostPinHash),
+      },
+    });
+  });
+
+  app.delete('/api/host/session', (req, res) => {
+    if (!isTrustedOrigin(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    clearHostCookieHeader(req, res);
+    res.json({ ok: true });
   });
 
   if (IS_PROD) {
@@ -255,7 +537,11 @@ async function startServer() {
     clearInterval(heartbeatInterval);
   });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieSession = verifyHostCookieToken(cookies[HOST_COOKIE_NAME]);
+    wsHostSessionMap.set(ws, cookieSession);
+
     ws.on('pong', () => {
       const meta = clientMetaMap.get(ws);
       if (meta) meta.isAlive = true;
@@ -271,7 +557,6 @@ async function startServer() {
       if (!msg || typeof msg.type !== 'string') return;
 
       if (msg.type === 'room:join') {
-        // Leave any previous room on the same socket cleanly
         if (clientMetaMap.has(ws)) {
           handleDisconnect(ws);
         }
@@ -288,21 +573,51 @@ async function startServer() {
         const room = getOrCreateRoom(roomId);
 
         if (role === 'host') {
-          if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+          const pin = sanitizeText(msg.pin, 20);
+          const wsCookie = wsHostSessionMap.get(ws);
+          const hasMatchingCookie =
+            Boolean(wsCookie && wsCookie.roomId === roomId) &&
+            (!room.activeHostTokenId || wsCookie?.hostTokenId === room.activeHostTokenId);
+          const hasMatchingPin = Boolean(room.hostPinHash && pin && verifyPin(pin, room.hostPinHash));
+
+          if (room.hostPinHash && !hasMatchingCookie && !hasMatchingPin) {
             sendJson(ws, {
               type: 'error',
-              message: 'Another host is already streaming in this room. Choose a different room code.',
+              message: 'Incorrect or missing Host PIN for this room.',
             });
             return;
           }
+
+          if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+            if (hasMatchingCookie || hasMatchingPin) {
+              // Cleanly supersede stale host connection after page refresh or takeover
+              const oldWs = room.hostWs;
+              clientMetaMap.delete(oldWs);
+              sendJson(oldWs, { type: 'session:replaced' });
+              oldWs.close();
+            } else {
+              sendJson(ws, {
+                type: 'error',
+                message: 'Another host is already streaming in this room. Enter the Host PIN or use a different room code.',
+              });
+              return;
+            }
+          }
+
+          if (room.hostGraceTimer) {
+            clearTimeout(room.hostGraceTimer);
+            room.hostGraceTimer = null;
+          }
+
           const clientId = crypto.randomUUID();
           const title = sanitizeText(msg.title, 80);
           if (title) room.title = title;
           room.hostName = name;
           room.hostId = clientId;
           room.hostWs = ws;
-          room.isLive = false;
-          room.startedAt = null;
+          if (msg.quality) {
+            room.hostQuality = sanitizeQuality(msg.quality);
+          }
 
           clientMetaMap.set(ws, {
             clientId,
@@ -313,13 +628,19 @@ async function startServer() {
             isAlive: true,
           });
 
+          const viewerList = Array.from(room.viewers.values()).map((v) => ({
+            id: v.id,
+            name: v.name,
+            quality: v.preferredQuality,
+          }));
+
           sendJson(ws, {
             type: 'room:joined',
             clientId,
             role: 'host',
             state: getPublicRoomSummary(room),
             chatHistory: room.chatHistory,
-            viewers: Array.from(room.viewers.values()).map((v) => ({ id: v.id, name: v.name })),
+            viewers: viewerList,
           });
 
           broadcastRoom(room, { type: 'room:state', state: getPublicRoomSummary(room) });
@@ -328,7 +649,8 @@ async function startServer() {
 
         // Viewer joining
         const clientId = crypto.randomUUID();
-        room.viewers.set(clientId, { id: clientId, name, ws });
+        const preferredQuality = sanitizeViewerQuality(msg.quality);
+        room.viewers.set(clientId, { id: clientId, name, ws, preferredQuality });
         clientMetaMap.set(ws, {
           clientId,
           roomId,
@@ -353,6 +675,7 @@ async function startServer() {
             type: 'viewer:joined',
             viewerId: clientId,
             viewerName: name,
+            quality: preferredQuality,
           });
         }
         return;
@@ -377,6 +700,9 @@ async function startServer() {
         if (typeof msg.micMuted === 'boolean') {
           room.hostMicMuted = msg.micMuted;
         }
+        if (msg.quality) {
+          room.hostQuality = sanitizeQuality(msg.quality);
+        }
         const title = sanitizeText(msg.title, 80);
         if (title) room.title = title;
 
@@ -385,7 +711,11 @@ async function startServer() {
         if (msg.isLive === true) {
           sendJson(room.hostWs, {
             type: 'viewer:sync',
-            viewers: Array.from(room.viewers.values()).map((v) => ({ id: v.id, name: v.name })),
+            viewers: Array.from(room.viewers.values()).map((v) => ({
+              id: v.id,
+              name: v.name,
+              quality: v.preferredQuality,
+            })),
           });
         }
         return;
@@ -393,11 +723,33 @@ async function startServer() {
 
       if (msg.type === 'stream:request-offer') {
         if (meta.role !== 'viewer') return;
+        const viewer = room.viewers.get(meta.clientId);
+        if (viewer && msg.quality) {
+          viewer.preferredQuality = sanitizeViewerQuality(msg.quality);
+        }
         if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && room.isLive) {
           sendJson(room.hostWs, {
             type: 'viewer:joined',
             viewerId: meta.clientId,
             viewerName: meta.name,
+            forceReset: Boolean(msg.forceReset),
+            quality: viewer?.preferredQuality ?? 'auto',
+          });
+        }
+        return;
+      }
+
+      if (msg.type === 'stream:quality') {
+        if (meta.role !== 'viewer') return;
+        const viewer = room.viewers.get(meta.clientId);
+        if (!viewer) return;
+        const nextQuality = sanitizeViewerQuality(msg.quality);
+        viewer.preferredQuality = nextQuality;
+        if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && room.isLive) {
+          sendJson(room.hostWs, {
+            type: 'viewer:quality',
+            viewerId: meta.clientId,
+            quality: nextQuality,
           });
         }
         return;
@@ -496,10 +848,12 @@ async function startServer() {
     });
 
     ws.on('close', () => {
+      wsHostSessionMap.delete(ws);
       handleDisconnect(ws);
     });
 
     ws.on('error', () => {
+      wsHostSessionMap.delete(ws);
       handleDisconnect(ws);
     });
   });

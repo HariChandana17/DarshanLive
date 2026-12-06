@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { Camera, HeartHandshake, Radio, Share2, Video, Flame } from 'lucide-react';
-import { Role, RoomSummary, STANDBY_IMAGE_URL } from '../types';
+import { Camera, Flame, HeartHandshake, KeyRound, Radio, RefreshCw, Share2, Video } from 'lucide-react';
+import { JoinParams, loadSavedHostPreferences } from '../hooks/usePujaStream';
+import { Role, RoomSummary, STANDBY_IMAGE_URL, VIDEO_QUALITY_OPTIONS, VideoQuality } from '../types';
 
 interface LandingViewProps {
   initialTab: Role;
@@ -8,7 +9,7 @@ interface LandingViewProps {
   invitedRoomInfo: (RoomSummary & { exists: boolean }) | null;
   connecting: boolean;
   error: string | null;
-  onSubmitJoin: (params: { roomId: string; role: Role; name: string; title?: string }) => void;
+  onSubmitJoin: (params: JoinParams) => void;
 }
 
 function generateDefaultRoomCode(): string {
@@ -46,10 +47,13 @@ export function LandingView({
   error,
   onSubmitJoin,
 }: LandingViewProps) {
+  const [savedPrefs] = useState(() => loadSavedHostPreferences());
   const [activeTab, setActiveTab] = useState<Role>(initialTab);
-  const [hostName, setHostName] = useState('');
-  const [ceremonyTitle, setCeremonyTitle] = useState('Family Puja & Aarti');
-  const [hostRoomCode, setHostRoomCode] = useState(() => generateDefaultRoomCode());
+  const [hostName, setHostName] = useState(savedPrefs.hostName);
+  const [ceremonyTitle, setCeremonyTitle] = useState(savedPrefs.title);
+  const [hostRoomCode, setHostRoomCode] = useState(savedPrefs.roomId);
+  const [hostPin, setHostPin] = useState('');
+  const [hostQuality, setHostQuality] = useState<VideoQuality>(savedPrefs.quality);
 
   const [viewerName, setViewerName] = useState('');
   const [viewerRoomInput, setViewerRoomInput] = useState(initialRoomCode);
@@ -74,11 +78,18 @@ export function LandingView({
       setLocalError('Room code must be at least 3 letters or numbers.');
       return;
     }
+    const cleanedPin = hostPin.trim();
+    if (cleanedPin && cleanedPin.length < 4) {
+      setLocalError('Host PIN must be at least 4 characters (or leave blank).');
+      return;
+    }
     onSubmitJoin({
       role: 'host',
       roomId: cleanedCode,
       name: hostName.trim() || 'Family Host',
       title: ceremonyTitle.trim() || 'Family Puja & Aarti',
+      pin: cleanedPin || undefined,
+      quality: hostQuality,
     });
   };
 
@@ -108,7 +119,7 @@ export function LandingView({
           <p className="text-xs sm:text-sm text-[#6B6156] mb-3">
             {isInviteFlow && invitedRoomInfo?.exists
               ? `Invited to ${invitedRoomInfo.title} · Hosted by ${invitedRoomInfo.hostName}`
-              : 'Private family stream · No sign-up required'}
+              : 'Private family stream · Saved room link with auto-rejoin'}
           </p>
 
           <h1 className="font-display text-3xl sm:text-5xl font-semibold tracking-tight text-[#181512] leading-[1.1] text-balance mb-4">
@@ -120,7 +131,7 @@ export function LandingView({
           <p className="text-base text-[#5C5349] leading-relaxed max-w-xl mb-7">
             {isInviteFlow
               ? 'Enter your name below to watch the live video feed and greet family members in real time.'
-              : 'Stream clear video and chants directly from your phone or laptop camera. Relatives join with one link and send blessings in real time.'}
+              : 'Stream clear HD video and voice directly from your phone or laptop camera. Relatives join with one link and send blessings in real time.'}
           </p>
 
           {/* Main Form Card */}
@@ -205,9 +216,19 @@ export function LandingView({
                     />
                   </div>
                   <div>
-                    <label htmlFor="host-room" className="block text-xs font-medium text-[#443D35] mb-1.5">
-                      Private Room Code
-                    </label>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label htmlFor="host-room" className="block text-xs font-medium text-[#443D35]">
+                        Saved Room Code
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setHostRoomCode(generateDefaultRoomCode())}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#C84B11] hover:text-[#A93D0C] cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>New Code</span>
+                      </button>
+                    </div>
                     <input
                       id="host-room"
                       type="text"
@@ -217,6 +238,42 @@ export function LandingView({
                       placeholder="sharma-puja"
                       className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm font-mono text-[#181512] focus:outline-none focus:ring-2 focus:ring-[#C84B11]/30 focus:border-[#C84B11]"
                     />
+                  </div>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3.5">
+                  <div>
+                    <label htmlFor="host-pin" className="flex items-center gap-1.5 text-xs font-medium text-[#443D35] mb-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-[#857A6D]" />
+                      <span>Host PIN (for rejoin)</span>
+                    </label>
+                    <input
+                      id="host-pin"
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={20}
+                      value={hostPin}
+                      onChange={(e) => setHostPin(e.target.value)}
+                      placeholder="Optional 4+ digit PIN"
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm font-mono text-[#181512] focus:outline-none focus:ring-2 focus:ring-[#C84B11]/30 focus:border-[#C84B11]"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="host-quality" className="block text-xs font-medium text-[#443D35] mb-1.5">
+                      Video Quality
+                    </label>
+                    <select
+                      id="host-quality"
+                      value={hostQuality}
+                      onChange={(e) => setHostQuality(e.target.value as VideoQuality)}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm text-[#181512] focus:outline-none focus:ring-2 focus:ring-[#C84B11]/30 focus:border-[#C84B11] cursor-pointer"
+                    >
+                      {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
 
@@ -321,7 +378,7 @@ export function LandingView({
             </div>
             <h3 className="text-base font-semibold text-[#181512]">02. Share one invite link</h3>
             <p className="text-sm text-[#5C5349] leading-relaxed">
-              Copy the private room link and send it in your family group chat—no apps or accounts needed.
+              Copy your saved room link and send it in your family group chat—no apps or accounts needed.
             </p>
           </div>
 
@@ -331,7 +388,7 @@ export function LandingView({
             </div>
             <h3 className="text-base font-semibold text-[#181512]">03. Celebrate together</h3>
             <p className="text-sm text-[#5C5349] leading-relaxed">
-              Watch the puja live with clear chant audio while relatives greet each other and send blessings.
+              Watch the puja live in crisp HD with clear voice audio while relatives greet each other and send blessings.
             </p>
           </div>
         </div>

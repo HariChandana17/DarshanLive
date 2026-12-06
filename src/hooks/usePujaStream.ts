@@ -3,19 +3,26 @@ import {
   AudioDeviceOption,
   ChatMessage,
   FloatingBlessing,
+  HostPreferences,
   ReactionKind,
   Role,
   RoomSummary,
   VIDEO_QUALITY_OPTIONS,
   VideoQuality,
+  ViewerQuality,
 } from '../types';
 
-interface JoinParams {
+export interface JoinParams {
   roomId: string;
   role: Role;
   name: string;
   title?: string;
+  pin?: string;
+  quality?: VideoQuality;
+  skipSessionPost?: boolean;
 }
+
+const PREFS_STORAGE_KEY = 'darshan_host_prefs_v1';
 
 const FALLBACK_ICE: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -29,9 +36,62 @@ function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function usePujaStream() {
+function qualityRank(q: VideoQuality): number {
+  if (q === '1080p') return 3;
+  if (q === '720p') return 2;
+  return 1;
+}
+
+function getPreset(q: VideoQuality) {
+  return VIDEO_QUALITY_OPTIONS.find((opt) => opt.value === q) ?? VIDEO_QUALITY_OPTIONS[1];
+}
+
+export function loadSavedHostPreferences(): HostPreferences {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<HostPreferences>;
+      const q = parsed.quality === '480p' || parsed.quality === '720p' || parsed.quality === '1080p'
+        ? parsed.quality
+        : '720p';
+      if (parsed.roomId && typeof parsed.roomId === 'string') {
+        return {
+          roomId: parsed.roomId,
+          hostName: typeof parsed.hostName === 'string' ? parsed.hostName : '',
+          title: typeof parsed.title === 'string' && parsed.title ? parsed.title : 'Family Puja & Aarti',
+          quality: q,
+        };
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  const words = ['puja', 'aarti', 'diya', 'prayer'];
+  const word = words[Math.floor(Math.random() * words.length)];
+  const suffix = Math.random().toString(36).slice(2, 6);
+  return {
+    roomId: `${word}-${suffix}`,
+    hostName: '',
+    title: 'Family Puja & Aarti',
+    quality: '720p',
+  };
+}
+
+export function saveHostPreferences(prefs: HostPreferences) {
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function usePujaStream(options?: { isInviteLink?: boolean }) {
+  const initialPrefs = useRef<HostPreferences>(loadSavedHostPreferences());
+  const isInviteLink = Boolean(options?.isInviteLink);
+
   const [joined, setJoined] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [restoringSession, setRestoringSession] = useState(!isInviteLink);
   const [role, setRole] = useState<Role>('viewer');
   const [clientId, setClientId] = useState<string | null>(null);
   const [roomState, setRoomState] = useState<RoomSummary | null>(null);
@@ -39,6 +99,7 @@ export function usePujaStream() {
   const [blessings, setBlessings] = useState<FloatingBlessing[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
+  const [reconnectingVideo, setReconnectingVideo] = useState(false);
 
   // Media states
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -49,7 +110,8 @@ export function usePujaStream() {
   const [audioDevices, setAudioDevices] = useState<AudioDeviceOption[]>([]);
   const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('environment');
-  const [videoQuality, setVideoQuality] = useState<VideoQuality>('720p');
+  const [videoQuality, setVideoQuality] = useState<VideoQuality>(initialPrefs.current.quality);
+  const [viewerQuality, setViewerQuality] = useState<ViewerQuality>('auto');
   const [musicMode, setMusicMode] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
 
@@ -57,12 +119,24 @@ export function usePujaStream() {
   const joinParamsRef = useRef<JoinParams | null>(null);
   const intentionalLeaveRef = useRef(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectVideoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(FALLBACK_ICE);
 
   const localStreamRef = useRef<MediaStream | null>(null);
   const hostPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const viewerQualityMapRef = useRef<Map<string, ViewerQuality>>(new Map());
+  const hostQualityRef = useRef<VideoQuality>(initialPrefs.current.quality);
+  const viewerQualityRef = useRef<ViewerQuality>('auto');
   const viewerPeerRef = useRef<RTCPeerConnection | null>(null);
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+
+  useEffect(() => {
+    hostQualityRef.current = videoQuality;
+  }, [videoQuality]);
+
+  useEffect(() => {
+    viewerQualityRef.current = viewerQuality;
+  }, [viewerQuality]);
 
   useEffect(() => {
     fetch('/api/ice-config')
@@ -77,7 +151,7 @@ export function usePujaStream() {
       });
   }, []);
 
-  // Live host microphone level meter so host can confirm voice is captured
+  // Live host microphone level meter
   useEffect(() => {
     if (!localStream || !micEnabled) {
       setMicLevel(0);
@@ -89,7 +163,8 @@ export function usePujaStream() {
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
     let rafId = 0;
@@ -130,7 +205,9 @@ export function usePujaStream() {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
+      return true;
     }
+    return false;
   }, []);
 
   const closeAllPeers = useCallback(() => {
@@ -138,6 +215,7 @@ export function usePujaStream() {
       pc.close();
     }
     hostPeersRef.current.clear();
+    viewerQualityMapRef.current.clear();
     if (viewerPeerRef.current) {
       viewerPeerRef.current.close();
       viewerPeerRef.current = null;
@@ -154,6 +232,50 @@ export function usePujaStream() {
     }
     setLocalStream(null);
   }, []);
+
+  const applySenderQuality = useCallback(
+    async (pc: RTCPeerConnection, hostQuality: VideoQuality, requestedViewerQuality: ViewerQuality) => {
+      const videoSender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (!videoSender) return;
+
+      const hostRank = qualityRank(hostQuality);
+      const effectiveTier: VideoQuality =
+        requestedViewerQuality === 'auto'
+          ? hostQuality
+          : qualityRank(requestedViewerQuality) < hostRank
+            ? requestedViewerQuality
+            : hostQuality;
+
+      const hostPreset = getPreset(hostQuality);
+      const targetPreset = getPreset(effectiveTier);
+      const scaleDown = Math.max(1, Number((hostPreset.height / targetPreset.height).toFixed(2)));
+
+      try {
+        const params = videoSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = targetPreset.maxBitrate;
+        params.encodings[0].scaleResolutionDownBy = scaleDown;
+        params.degradationPreference = 'maintain-resolution';
+        await videoSender.setParameters(params);
+      } catch {
+        // Fallback without degradationPreference if unsupported by browser
+        try {
+          const params = videoSender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          params.encodings[0].maxBitrate = targetPreset.maxBitrate;
+          params.encodings[0].scaleResolutionDownBy = scaleDown;
+          await videoSender.setParameters(params);
+        } catch {
+          // Ignore browser-specific parameter rejection
+        }
+      }
+    },
+    [],
+  );
 
   const refreshAudioDevices = useCallback(async (activeStream?: MediaStream) => {
     try {
@@ -185,10 +307,10 @@ export function usePujaStream() {
       micDeviceId?: string;
     }) => {
       const targetFacing = opts?.facing ?? facingMode;
-      const targetQuality = opts?.quality ?? videoQuality;
+      const targetQuality = opts?.quality ?? hostQualityRef.current;
       const targetChant = opts?.chantMode ?? musicMode;
       const targetMicId = opts?.micDeviceId !== undefined ? opts.micDeviceId : selectedMicId;
-      const preset = VIDEO_QUALITY_OPTIONS.find((q) => q.value === targetQuality) ?? VIDEO_QUALITY_OPTIONS[1];
+      const preset = getPreset(targetQuality);
 
       setMediaError(null);
       try {
@@ -204,14 +326,13 @@ export function usePujaStream() {
           stream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: { ideal: targetFacing },
-              width: { ideal: preset.width },
-              height: { ideal: preset.height },
+              width: { min: 640, ideal: preset.width },
+              height: { min: 360, ideal: preset.height },
               frameRate: { ideal: 30 },
             },
             audio: audioConstraints,
           });
         } catch {
-          // Fallback to permissive constraints if device doesn't support exact facingMode/resolution/deviceId
           stream = await navigator.mediaDevices.getUserMedia({
             video: true,
             audio: true,
@@ -222,19 +343,20 @@ export function usePujaStream() {
           setMediaError('Camera started, but no microphone was detected. Remote viewers will not hear audio.');
         }
 
-        // Preserve mute/video-off states across camera swaps
         stream.getVideoTracks().forEach((t) => {
           t.enabled = cameraEnabled;
+          if ('contentHint' in t) {
+            t.contentHint = 'detail';
+          }
         });
         stream.getAudioTracks().forEach((t) => {
           t.enabled = micEnabled;
         });
 
-        // Swap tracks on existing WebRTC connections seamlessly
         const newVideoTrack = stream.getVideoTracks()[0] ?? null;
         const newAudioTrack = stream.getAudioTracks()[0] ?? null;
 
-        for (const pc of hostPeersRef.current.values()) {
+        for (const [viewerId, pc] of hostPeersRef.current.entries()) {
           for (const transceiver of pc.getTransceivers()) {
             const kind = transceiver.sender.track?.kind ?? transceiver.receiver.track?.kind;
             if (kind === 'video' && newVideoTrack) {
@@ -243,6 +365,8 @@ export function usePujaStream() {
               await transceiver.sender.replaceTrack(newAudioTrack);
             }
           }
+          const vq = viewerQualityMapRef.current.get(viewerId) ?? 'auto';
+          await applySenderQuality(pc, targetQuality, vq);
         }
 
         if (localStreamRef.current) {
@@ -264,7 +388,7 @@ export function usePujaStream() {
         return null;
       }
     },
-    [cameraEnabled, facingMode, micEnabled, musicMode, refreshAudioDevices, selectedMicId, videoQuality],
+    [applySenderQuality, cameraEnabled, facingMode, micEnabled, musicMode, refreshAudioDevices, selectedMicId],
   );
 
   const flushPendingCandidates = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
@@ -281,9 +405,12 @@ export function usePujaStream() {
   }, []);
 
   const createHostOfferForViewer = useCallback(
-    async (viewerId: string) => {
+    async (viewerId: string, requestedQuality?: ViewerQuality) => {
       const stream = localStreamRef.current;
       if (!stream) return;
+
+      const vq = requestedQuality ?? viewerQualityMapRef.current.get(viewerId) ?? 'auto';
+      viewerQualityMapRef.current.set(viewerId, vq);
 
       const existing = hostPeersRef.current.get(viewerId);
       if (existing) {
@@ -297,6 +424,8 @@ export function usePujaStream() {
       for (const track of stream.getTracks()) {
         pc.addTrack(track, stream);
       }
+
+      await applySenderQuality(pc, hostQualityRef.current, vq);
 
       pc.onicecandidate = (event) => {
         if (event.candidate) {
@@ -330,7 +459,7 @@ export function usePujaStream() {
         hostPeersRef.current.delete(viewerId);
       }
     },
-    [sendWs],
+    [applySenderQuality, sendWs],
   );
 
   const handleOfferAsViewer = useCallback(
@@ -352,8 +481,12 @@ export function usePujaStream() {
             tracksById.set(t.id, t);
           }
         }
-        // Always pass a fresh MediaStream reference so React updates when both video and audio arrive
         setRemoteStream(new MediaStream(Array.from(tracksById.values())));
+        setReconnectingVideo(false);
+        if (reconnectVideoTimerRef.current) {
+          clearTimeout(reconnectVideoTimerRef.current);
+          reconnectVideoTimerRef.current = null;
+        }
       };
 
       pc.onicecandidate = (event) => {
@@ -368,7 +501,7 @@ export function usePujaStream() {
 
       pc.onconnectionstatechange = () => {
         if (pc.connectionState === 'failed') {
-          sendWs({ type: 'stream:request-offer' });
+          sendWs({ type: 'stream:request-offer', forceReset: true, quality: viewerQualityRef.current });
         }
       };
 
@@ -387,6 +520,7 @@ export function usePujaStream() {
         if (viewerPeerRef.current === pc) {
           viewerPeerRef.current = null;
         }
+        setReconnectingVideo(false);
       }
     },
     [flushPendingCandidates, sendWs],
@@ -419,6 +553,8 @@ export function usePujaStream() {
             role: params.role,
             name: params.name,
             title: params.title,
+            pin: params.pin,
+            quality: params.role === 'host' ? hostQualityRef.current : viewerQualityRef.current,
           }),
         );
       };
@@ -437,14 +573,29 @@ export function usePujaStream() {
           return;
         }
 
+        if (msg.type === 'session:replaced') {
+          intentionalLeaveRef.current = true;
+          return;
+        }
+
         if (msg.type === 'room:joined') {
           setConnecting(false);
           setJoined(true);
           setRole(msg.role === 'host' ? 'host' : 'viewer');
           setClientId(typeof msg.clientId === 'string' ? msg.clientId : null);
-          if (msg.state) setRoomState(msg.state as RoomSummary);
+          const nextState = msg.state as RoomSummary | undefined;
+          if (nextState) setRoomState(nextState);
           if (Array.isArray(msg.chatHistory)) {
             setMessages(msg.chatHistory as ChatMessage[]);
+          }
+
+          // If host rejoined while room is still live, immediately sync offers to all connected viewers
+          if (msg.role === 'host' && nextState?.isLive && Array.isArray(msg.viewers)) {
+            for (const v of msg.viewers) {
+              if (v && typeof v.id === 'string') {
+                await createHostOfferForViewer(v.id, v.quality as ViewerQuality | undefined);
+              }
+            }
           }
           return;
         }
@@ -458,20 +609,31 @@ export function usePujaStream() {
               viewerPeerRef.current = null;
             }
             setRemoteStream(null);
+            setReconnectingVideo(false);
           }
           return;
         }
 
         if (msg.type === 'viewer:joined' && typeof msg.viewerId === 'string') {
-          await createHostOfferForViewer(msg.viewerId);
+          await createHostOfferForViewer(msg.viewerId, msg.quality as ViewerQuality | undefined);
           return;
         }
 
         if (msg.type === 'viewer:sync' && Array.isArray(msg.viewers)) {
           for (const v of msg.viewers) {
             if (v && typeof v.id === 'string') {
-              await createHostOfferForViewer(v.id);
+              await createHostOfferForViewer(v.id, v.quality as ViewerQuality | undefined);
             }
+          }
+          return;
+        }
+
+        if (msg.type === 'viewer:quality' && typeof msg.viewerId === 'string') {
+          const nextQ = (msg.quality as ViewerQuality) ?? 'auto';
+          viewerQualityMapRef.current.set(msg.viewerId, nextQ);
+          const pc = hostPeersRef.current.get(msg.viewerId);
+          if (pc) {
+            await applySenderQuality(pc, hostQualityRef.current, nextQ);
           }
           return;
         }
@@ -482,6 +644,7 @@ export function usePujaStream() {
             pc.close();
             hostPeersRef.current.delete(msg.viewerId);
           }
+          viewerQualityMapRef.current.delete(msg.viewerId);
           return;
         }
 
@@ -553,36 +716,139 @@ export function usePujaStream() {
             if (joinParamsRef.current) {
               connectWebSocket(joinParamsRef.current);
             }
-          }, 2000);
+          }, 1800);
         }
       };
     },
-    [createHostOfferForViewer, flushPendingCandidates, handleOfferAsViewer],
+    [applySenderQuality, createHostOfferForViewer, flushPendingCandidates, handleOfferAsViewer],
   );
 
   const joinRoom = useCallback(
     async (params: JoinParams) => {
       intentionalLeaveRef.current = false;
+      setError(null);
+
+      if (params.role === 'host') {
+        const chosenQuality = params.quality ?? hostQualityRef.current;
+        hostQualityRef.current = chosenQuality;
+        setVideoQuality(chosenQuality);
+
+        saveHostPreferences({
+          roomId: params.roomId,
+          hostName: params.name,
+          title: params.title ?? 'Family Puja & Aarti',
+          quality: chosenQuality,
+        });
+
+        if (!params.skipSessionPost) {
+          setConnecting(true);
+          try {
+            const res = await fetch('/api/host/session', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'DarshanLive',
+              },
+              body: JSON.stringify({
+                roomId: params.roomId,
+                name: params.name,
+                title: params.title,
+                pin: params.pin,
+                quality: chosenQuality,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setError(typeof data.error === 'string' ? data.error : 'Could not start host session.');
+              setConnecting(false);
+              return;
+            }
+          } catch {
+            setError('Could not connect to server. Please try again.');
+            setConnecting(false);
+            return;
+          }
+        }
+      }
+
       joinParamsRef.current = params;
       setRole(params.role);
       setMessages([]);
       setRemoteStream(null);
 
       if (params.role === 'host') {
-        await acquireCamera();
+        await acquireCamera({ quality: params.quality ?? hostQualityRef.current });
       }
       connectWebSocket(params);
     },
     [acquireCamera, connectWebSocket],
   );
 
+  // Auto-rejoin host room on browser refresh via HttpOnly signed cookie
+  useEffect(() => {
+    if (isInviteLink) {
+      setRestoringSession(false);
+      return;
+    }
+
+    let cancelled = false;
+    fetch('/api/host/session')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.authenticated && data.session) {
+          const s = data.session as {
+            roomId: string;
+            hostName: string;
+            title: string;
+            quality: VideoQuality;
+          };
+          void joinRoom({
+            role: 'host',
+            roomId: s.roomId,
+            name: s.hostName,
+            title: s.title,
+            quality: s.quality,
+            skipSessionPost: true,
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore restore failure
+      })
+      .finally(() => {
+        if (!cancelled) setRestoringSession(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const leaveRoom = useCallback(() => {
     intentionalLeaveRef.current = true;
+    const wasHost = role === 'host';
     joinParamsRef.current = null;
+
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+    if (reconnectVideoTimerRef.current) {
+      clearTimeout(reconnectVideoTimerRef.current);
+      reconnectVideoTimerRef.current = null;
+    }
+
+    if (wasHost) {
+      sendWs({ type: 'stream:status', isLive: false });
+      void fetch('/api/host/session', {
+        method: 'DELETE',
+        headers: { 'X-Requested-With': 'DarshanLive' },
+      }).catch(() => undefined);
+    }
+
     if (wsRef.current) {
       wsRef.current.onclose = null;
       wsRef.current.close();
@@ -593,13 +859,14 @@ export function usePujaStream() {
     setJoined(false);
     setConnecting(false);
     setWsConnected(false);
+    setReconnectingVideo(false);
     setRoomState(null);
     setRemoteStream(null);
     setMessages([]);
     setBlessings([]);
     setError(null);
     setMediaError(null);
-  }, [closeAllPeers, stopLocalMedia]);
+  }, [closeAllPeers, role, sendWs, stopLocalMedia]);
 
   const toggleLive = useCallback(
     async (nextLive: boolean, customTitle?: string) => {
@@ -614,6 +881,7 @@ export function usePujaStream() {
         type: 'stream:status',
         isLive: nextLive,
         micMuted: !micEnabled,
+        quality: hostQualityRef.current,
         title: customTitle,
       });
     },
@@ -660,10 +928,25 @@ export function usePujaStream() {
 
   const changeQuality = useCallback(
     async (quality: VideoQuality) => {
+      hostQualityRef.current = quality;
       setVideoQuality(quality);
+
+      const saved = loadSavedHostPreferences();
+      saveHostPreferences({ ...saved, quality });
+
+      sendWs({ type: 'stream:status', quality });
       await acquireCamera({ quality });
     },
-    [acquireCamera],
+    [acquireCamera, sendWs],
+  );
+
+  const changeViewerQuality = useCallback(
+    (quality: ViewerQuality) => {
+      viewerQualityRef.current = quality;
+      setViewerQuality(quality);
+      sendWs({ type: 'stream:quality', quality });
+    },
+    [sendWs],
   );
 
   const toggleMusicMode = useCallback(async () => {
@@ -696,13 +979,37 @@ export function usePujaStream() {
   );
 
   const requestReconnectVideo = useCallback(() => {
-    sendWs({ type: 'stream:request-offer' });
-  }, [sendWs]);
+    setReconnectingVideo(true);
+    if (reconnectVideoTimerRef.current) {
+      clearTimeout(reconnectVideoTimerRef.current);
+    }
+    reconnectVideoTimerRef.current = setTimeout(() => {
+      setReconnectingVideo(false);
+    }, 6000);
+
+    // Tear down any stuck peer connection completely
+    if (viewerPeerRef.current) {
+      viewerPeerRef.current.close();
+      viewerPeerRef.current = null;
+    }
+    pendingCandidatesRef.current.clear();
+
+    const sent = sendWs({
+      type: 'stream:request-offer',
+      forceReset: true,
+      quality: viewerQualityRef.current,
+    });
+
+    if (!sent && joinParamsRef.current) {
+      connectWebSocket(joinParamsRef.current);
+    }
+  }, [connectWebSocket, sendWs]);
 
   useEffect(() => {
     return () => {
       intentionalLeaveRef.current = true;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (reconnectVideoTimerRef.current) clearTimeout(reconnectVideoTimerRef.current);
       if (wsRef.current) {
         wsRef.current.onclose = null;
         wsRef.current.close();
@@ -715,7 +1022,9 @@ export function usePujaStream() {
   return {
     joined,
     connecting,
+    restoringSession,
     wsConnected,
+    reconnectingVideo,
     role,
     clientId,
     roomState,
@@ -732,6 +1041,7 @@ export function usePujaStream() {
     selectedMicId,
     facingMode,
     videoQuality,
+    viewerQuality,
     musicMode,
     joinRoom,
     leaveRoom,
@@ -741,6 +1051,7 @@ export function usePujaStream() {
     changeMicDevice,
     flipCamera,
     changeQuality,
+    changeViewerQuality,
     toggleMusicMode,
     acquireCamera,
     sendChat,

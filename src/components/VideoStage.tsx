@@ -14,6 +14,7 @@ interface VideoStageProps {
   facingMode: 'user' | 'environment';
   blessings: FloatingBlessing[];
   viewerMuted: boolean;
+  reconnectingVideo?: boolean;
   onSetViewerMuted: (muted: boolean) => void;
   onRequestReconnect: () => void;
 }
@@ -54,6 +55,7 @@ export function VideoStage({
   facingMode,
   blessings,
   viewerMuted,
+  reconnectingVideo,
   onSetViewerMuted,
   onRequestReconnect,
 }: VideoStageProps) {
@@ -191,10 +193,11 @@ export function VideoStage({
               <button
                 type="button"
                 onClick={onRequestReconnect}
-                className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-white text-[#181512] text-sm font-medium hover:bg-stone-100 transition-colors cursor-pointer"
+                disabled={reconnectingVideo}
+                className="mt-4 inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-white text-[#181512] text-sm font-medium hover:bg-stone-100 disabled:opacity-75 transition-colors cursor-pointer"
               >
-                <RefreshCw className="w-4 h-4" />
-                Reconnect Video
+                <RefreshCw className={`w-4 h-4 ${reconnectingVideo ? 'animate-spin' : ''}`} />
+                <span>{reconnectingVideo ? 'Reconnecting...' : 'Reconnect Video'}</span>
               </button>
             )}
           </div>

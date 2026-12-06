@@ -19,8 +19,15 @@ import {
 import { ChatPanel } from './components/ChatPanel';
 import { LandingView } from './components/LandingView';
 import { VideoStage } from './components/VideoStage';
-import { usePujaStream } from './hooks/usePujaStream';
-import { Role, RoomSummary, VIDEO_QUALITY_OPTIONS, VideoQuality } from './types';
+import { loadSavedHostPreferences, usePujaStream } from './hooks/usePujaStream';
+import {
+  Role,
+  RoomSummary,
+  VIDEO_QUALITY_OPTIONS,
+  VIEWER_QUALITY_OPTIONS,
+  VideoQuality,
+  ViewerQuality,
+} from './types';
 
 function readInitialWatchCode(): string {
   if (typeof window === 'undefined') return '';
@@ -36,7 +43,7 @@ export default function App() {
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [confirmEndBeforeLeave, setConfirmEndBeforeLeave] = useState(false);
 
-  const stream = usePujaStream();
+  const stream = usePujaStream({ isInviteLink: Boolean(initialWatchCode) });
 
   useEffect(() => {
     if (!initialWatchCode) return;
@@ -105,6 +112,18 @@ export default function App() {
     setLandingTab(targetTab);
   };
 
+  const handleInstantStartPuja = () => {
+    const prefs = loadSavedHostPreferences();
+    setLandingTab('host');
+    void stream.joinRoom({
+      role: 'host',
+      roomId: prefs.roomId,
+      name: prefs.hostName || 'Family Host',
+      title: prefs.title || 'Family Puja & Aarti',
+      quality: prefs.quality,
+    });
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAF8F5] text-[#181512]">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
@@ -159,11 +178,12 @@ export default function App() {
             ) : (
               <button
                 type="button"
-                onClick={() => setLandingTab('host')}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#181512] hover:bg-[#2E2822] text-white text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={handleInstantStartPuja}
+                disabled={stream.connecting || stream.restoringSession}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#181512] hover:bg-[#2E2822] disabled:opacity-60 text-white text-xs sm:text-sm font-medium inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Video className="w-4 h-4" />
-                <span>Start Puja</span>
+                <span>{stream.connecting ? 'Opening...' : 'Start Puja'}</span>
               </button>
             )}
           </div>
@@ -215,6 +235,7 @@ export default function App() {
                 facingMode={stream.facingMode}
                 blessings={stream.blessings}
                 viewerMuted={viewerMuted}
+                reconnectingVideo={stream.reconnectingVideo}
                 onSetViewerMuted={setViewerMuted}
                 onRequestReconnect={stream.requestReconnectVideo}
               />
@@ -397,13 +418,30 @@ export default function App() {
                         <span>{viewerMuted ? 'Turn On Sound' : 'Sound On'}</span>
                       </button>
 
+                      <label className="inline-flex items-center gap-2 min-h-[44px] px-3 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm text-[#181512]">
+                        <span className="text-xs text-[#5C5349]">Quality</span>
+                        <select
+                          aria-label="Viewer video quality"
+                          value={stream.viewerQuality}
+                          onChange={(e) => stream.changeViewerQuality(e.target.value as ViewerQuality)}
+                          className="bg-transparent text-sm font-medium focus:outline-none cursor-pointer"
+                        >
+                          {VIEWER_QUALITY_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
                       <button
                         type="button"
                         onClick={stream.requestReconnectVideo}
-                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        disabled={stream.reconnectingVideo}
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] disabled:opacity-70 border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        <RefreshCw className="w-4 h-4" />
-                        <span>Refresh Stream</span>
+                        <RefreshCw className={`w-4 h-4 ${stream.reconnectingVideo ? 'animate-spin' : ''}`} />
+                        <span>{stream.reconnectingVideo ? 'Reconnecting...' : 'Refresh Stream'}</span>
                       </button>
 
                       <button
