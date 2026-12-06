@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AudioDeviceOption,
   ChatMessage,
   FloatingBlessing,
   ReactionKind,
@@ -44,9 +45,12 @@ export function usePujaStream() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [cameraEnabled, setCameraEnabled] = useState(true);
   const [micEnabled, setMicEnabled] = useState(true);
+  const [micLevel, setMicLevel] = useState(0);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceOption[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('environment');
   const [videoQuality, setVideoQuality] = useState<VideoQuality>('720p');
-  const [musicMode, setMusicMode] = useState(true);
+  const [musicMode, setMusicMode] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -72,6 +76,55 @@ export function usePujaStream() {
         // Keep fallback STUN servers
       });
   }, []);
+
+  // Live host microphone level meter so host can confirm voice is captured
+  useEffect(() => {
+    if (!localStream || !micEnabled) {
+      setMicLevel(0);
+      return;
+    }
+    const audioTracks = localStream.getAudioTracks();
+    if (audioTracks.length === 0) {
+      setMicLevel(0);
+      return;
+    }
+
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    let rafId = 0;
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(new MediaStream([audioTracks[0]]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+
+      const tick = () => {
+        analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 1) {
+          sum += data[i];
+        }
+        const avg = sum / data.length;
+        const normalized = Math.min(100, Math.round((avg / 90) * 100));
+        setMicLevel(normalized);
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+    } catch {
+      setMicLevel(0);
+    }
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (ctx) {
+        void ctx.close().catch(() => undefined);
+      }
+    };
+  }, [localStream, micEnabled]);
 
   const sendWs = useCallback((payload: unknown) => {
     const ws = wsRef.current;
@@ -102,16 +155,51 @@ export function usePujaStream() {
     setLocalStream(null);
   }, []);
 
+  const refreshAudioDevices = useCallback(async (activeStream?: MediaStream) => {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Microphone ${idx + 1}`,
+        }));
+      setAudioDevices(mics);
+      const currentAudioTrack = activeStream?.getAudioTracks()[0];
+      const currentDeviceId = currentAudioTrack?.getSettings().deviceId;
+      if (currentDeviceId) {
+        setSelectedMicId(currentDeviceId);
+      } else if (mics.length > 0) {
+        setSelectedMicId((prev) => prev || mics[0].deviceId);
+      }
+    } catch {
+      // Ignore enumerateDevices failure
+    }
+  }, []);
+
   const acquireCamera = useCallback(
-    async (opts?: { facing?: 'user' | 'environment'; quality?: VideoQuality; chantMode?: boolean }) => {
+    async (opts?: {
+      facing?: 'user' | 'environment';
+      quality?: VideoQuality;
+      chantMode?: boolean;
+      micDeviceId?: string;
+    }) => {
       const targetFacing = opts?.facing ?? facingMode;
       const targetQuality = opts?.quality ?? videoQuality;
       const targetChant = opts?.chantMode ?? musicMode;
+      const targetMicId = opts?.micDeviceId !== undefined ? opts.micDeviceId : selectedMicId;
       const preset = VIDEO_QUALITY_OPTIONS.find((q) => q.value === targetQuality) ?? VIDEO_QUALITY_OPTIONS[1];
 
       setMediaError(null);
       try {
         let stream: MediaStream;
+        const audioConstraints: MediaTrackConstraints = {
+          echoCancellation: true,
+          noiseSuppression: !targetChant,
+          autoGainControl: true,
+          ...(targetMicId ? { deviceId: { ideal: targetMicId } } : {}),
+        };
+
         try {
           stream = await navigator.mediaDevices.getUserMedia({
             video: {
@@ -120,18 +208,18 @@ export function usePujaStream() {
               height: { ideal: preset.height },
               frameRate: { ideal: 30 },
             },
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: !targetChant,
-              autoGainControl: true,
-            },
+            audio: audioConstraints,
           });
         } catch {
-          // Fallback to permissive constraints if device doesn't support exact facingMode/resolution
+          // Fallback to permissive constraints if device doesn't support exact facingMode/resolution/deviceId
           stream = await navigator.mediaDevices.getUserMedia({
             video: true,
             audio: true,
           });
+        }
+
+        if (stream.getAudioTracks().length === 0) {
+          setMediaError('Camera started, but no microphone was detected. Remote viewers will not hear audio.');
         }
 
         // Preserve mute/video-off states across camera swaps
@@ -147,11 +235,12 @@ export function usePujaStream() {
         const newAudioTrack = stream.getAudioTracks()[0] ?? null;
 
         for (const pc of hostPeersRef.current.values()) {
-          for (const sender of pc.getSenders()) {
-            if (sender.track?.kind === 'video' && newVideoTrack) {
-              await sender.replaceTrack(newVideoTrack);
-            } else if (sender.track?.kind === 'audio' && newAudioTrack) {
-              await sender.replaceTrack(newAudioTrack);
+          for (const transceiver of pc.getTransceivers()) {
+            const kind = transceiver.sender.track?.kind ?? transceiver.receiver.track?.kind;
+            if (kind === 'video' && newVideoTrack) {
+              await transceiver.sender.replaceTrack(newVideoTrack);
+            } else if (kind === 'audio' && newAudioTrack) {
+              await transceiver.sender.replaceTrack(newAudioTrack);
             }
           }
         }
@@ -164,6 +253,7 @@ export function usePujaStream() {
 
         localStreamRef.current = stream;
         setLocalStream(stream);
+        void refreshAudioDevices(stream);
         return stream;
       } catch (err) {
         const msg =
@@ -174,7 +264,7 @@ export function usePujaStream() {
         return null;
       }
     },
-    [cameraEnabled, facingMode, micEnabled, musicMode, videoQuality],
+    [cameraEnabled, facingMode, micEnabled, musicMode, refreshAudioDevices, selectedMicId, videoQuality],
   );
 
   const flushPendingCandidates = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
@@ -253,16 +343,17 @@ export function usePujaStream() {
       const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
       viewerPeerRef.current = pc;
 
-      const inboundStream = new MediaStream();
-      setRemoteStream(inboundStream);
+      const tracksById = new Map<string, MediaStreamTrack>();
 
       pc.ontrack = (event) => {
+        tracksById.set(event.track.id, event.track);
         if (event.streams && event.streams[0]) {
-          setRemoteStream(event.streams[0]);
-        } else {
-          inboundStream.addTrack(event.track);
-          setRemoteStream(new MediaStream(inboundStream.getTracks()));
+          for (const t of event.streams[0].getTracks()) {
+            tracksById.set(t.id, t);
+          }
         }
+        // Always pass a fresh MediaStream reference so React updates when both video and audio arrive
+        setRemoteStream(new MediaStream(Array.from(tracksById.values())));
       };
 
       pc.onicecandidate = (event) => {
@@ -522,10 +613,11 @@ export function usePujaStream() {
       sendWs({
         type: 'stream:status',
         isLive: nextLive,
+        micMuted: !micEnabled,
         title: customTitle,
       });
     },
-    [acquireCamera, closeAllPeers, sendWs],
+    [acquireCamera, closeAllPeers, micEnabled, sendWs],
   );
 
   const toggleCamera = useCallback(() => {
@@ -546,7 +638,19 @@ export function usePujaStream() {
       t.enabled = next;
     });
     setMicEnabled(next);
-  }, [micEnabled]);
+    sendWs({
+      type: 'stream:status',
+      micMuted: !next,
+    });
+  }, [micEnabled, sendWs]);
+
+  const changeMicDevice = useCallback(
+    async (deviceId: string) => {
+      setSelectedMicId(deviceId);
+      await acquireCamera({ micDeviceId: deviceId });
+    },
+    [acquireCamera],
+  );
 
   const flipCamera = useCallback(async () => {
     const nextFacing = facingMode === 'environment' ? 'user' : 'environment';
@@ -623,6 +727,9 @@ export function usePujaStream() {
     remoteStream,
     cameraEnabled,
     micEnabled,
+    micLevel,
+    audioDevices,
+    selectedMicId,
     facingMode,
     videoQuality,
     musicMode,
@@ -631,6 +738,7 @@ export function usePujaStream() {
     toggleLive,
     toggleCamera,
     toggleMic,
+    changeMicDevice,
     flipCamera,
     changeQuality,
     toggleMusicMode,

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Flame, Flower2, Heart, HandHeart, Maximize2, Volume2, VolumeX, RefreshCw, Radio } from 'lucide-react';
+import { Flame, Flower2, Heart, HandHeart, Maximize2, MicOff, Volume2, VolumeX, RefreshCw, Radio } from 'lucide-react';
 import { FloatingBlessing, ReactionKind, Role, STANDBY_IMAGE_URL } from '../types';
 
 interface VideoStageProps {
   role: Role;
   isLive: boolean;
   hostConnected: boolean;
+  hostMicMuted?: boolean;
   startedAt: number | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
@@ -13,7 +14,7 @@ interface VideoStageProps {
   facingMode: 'user' | 'environment';
   blessings: FloatingBlessing[];
   viewerMuted: boolean;
-  onToggleViewerMuted: () => void;
+  onSetViewerMuted: (muted: boolean) => void;
   onRequestReconnect: () => void;
 }
 
@@ -45,6 +46,7 @@ export function VideoStage({
   role,
   isLive,
   hostConnected,
+  hostMicMuted,
   startedAt,
   localStream,
   remoteStream,
@@ -52,7 +54,7 @@ export function VideoStage({
   facingMode,
   blessings,
   viewerMuted,
-  onToggleViewerMuted,
+  onSetViewerMuted,
   onRequestReconnect,
 }: VideoStageProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -74,18 +76,24 @@ export function VideoStage({
     const activeStream = role === 'host' ? localStream : remoteStream;
     if (!activeStream) {
       videoEl.srcObject = null;
+      setNeedsTapToPlay(false);
       return;
     }
 
     videoEl.srcObject = activeStream;
+    videoEl.volume = 1.0;
     videoEl.muted = role === 'host' ? true : viewerMuted;
 
     const attemptPlay = async () => {
       try {
         await videoEl.play();
-        setNeedsTapToPlay(false);
+        if (role === 'viewer' && videoEl.muted && !viewerMuted) {
+          setNeedsTapToPlay(true);
+        } else {
+          setNeedsTapToPlay(false);
+        }
       } catch {
-        // Browser autoplay policy blocked unmuted playback; mute and show unmute prompt
+        // Browser autoplay policy blocked unmuted playback; start muted video and show prominent unmute button
         if (role === 'viewer') {
           videoEl.muted = true;
           setNeedsTapToPlay(true);
@@ -103,16 +111,15 @@ export function VideoStage({
 
   const handleUnmuteTap = async () => {
     const videoEl = videoRef.current;
-    if (role === 'viewer' && viewerMuted) {
-      onToggleViewerMuted();
-    }
+    onSetViewerMuted(false);
     if (videoEl) {
       videoEl.muted = false;
+      videoEl.volume = 1.0;
       try {
         await videoEl.play();
         setNeedsTapToPlay(false);
       } catch {
-        // Ignore
+        // Retry once cleanly
       }
     }
   };
@@ -127,8 +134,11 @@ export function VideoStage({
     }
   };
 
-  const showStandbyForViewer = role === 'viewer' && (!isLive || !remoteStream);
+  const hasRemoteVideo = Boolean(remoteStream && remoteStream.getVideoTracks().length > 0);
+  const hasRemoteAudio = Boolean(remoteStream && remoteStream.getAudioTracks().length > 0);
+  const showStandbyForViewer = role === 'viewer' && (!isLive || !remoteStream || (!hasRemoteVideo && !hasRemoteAudio));
   const showCameraPausedForHost = role === 'host' && (!localStream || !cameraEnabled);
+  const showUnmuteOverlay = role === 'viewer' && isLive && Boolean(remoteStream) && (needsTapToPlay || viewerMuted);
 
   return (
     <div
@@ -167,14 +177,14 @@ export function VideoStage({
             </div>
             <h3 className="font-display text-xl sm:text-2xl font-semibold text-white mb-1.5">
               {isLive
-                ? 'Connecting video feed...'
+                ? 'Connecting video & voice...'
                 : hostConnected
                   ? 'Host is preparing the altar'
                   : 'Waiting for the ceremony to begin'}
             </h3>
             <p className="text-sm text-stone-200 leading-relaxed">
               {isLive
-                ? 'Establishing a direct video connection with the host.'
+                ? 'Establishing a direct video and audio connection with the host.'
                 : 'Stay on this page—the video will appear automatically as soon as the host goes live.'}
             </p>
             {isLive && (
@@ -207,7 +217,7 @@ export function VideoStage({
       )}
 
       {/* Top Live Telemetry Strip (real live streaming indicator only) */}
-      <div className="absolute top-3 left-3 right-3 flex items-center justify-between pointer-events-none">
+      <div className="absolute top-3 left-3 right-3 flex items-center justify-between gap-2 pointer-events-none">
         {isLive ? (
           <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#12100E]/75 backdrop-blur-sm text-white text-xs font-medium">
             <span className="inline-flex items-center gap-1.5 text-[#FF7A45]">
@@ -224,10 +234,17 @@ export function VideoStage({
             {role === 'host' ? 'Camera Preview (Not Live Yet)' : 'Standby'}
           </div>
         )}
+
+        {role === 'viewer' && isLive && hostMicMuted && (
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#12100E]/80 backdrop-blur-sm text-amber-200 text-xs font-medium">
+            <MicOff className="w-3.5 h-3.5" />
+            <span>Host mic muted</span>
+          </div>
+        )}
       </div>
 
       {/* Floating Blessings */}
-      <div className="absolute bottom-14 right-4 flex flex-col items-end gap-1.5 pointer-events-none overflow-hidden">
+      <div className="absolute bottom-16 right-4 flex flex-col items-end gap-1.5 pointer-events-none overflow-hidden">
         {blessings.map((b) => (
           <div
             key={b.id}
@@ -239,26 +256,26 @@ export function VideoStage({
         ))}
       </div>
 
-      {/* Tap to Unmute Prompt for Viewer if Autoplay Blocked Audio */}
-      {role === 'viewer' && isLive && remoteStream && (needsTapToPlay || viewerMuted) && (
-        <div className="absolute bottom-3 left-3 z-20">
+      {/* Prominent Tap-to-Unmute Overlay when Browser Muted Autoplay */}
+      {showUnmuteOverlay && (
+        <div className="absolute inset-x-0 bottom-4 z-20 flex justify-center px-4 pointer-events-none">
           <button
             type="button"
             onClick={handleUnmuteTap}
-            className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-[#C84B11] hover:bg-[#A93D0C] text-white text-sm font-medium shadow-md transition-colors cursor-pointer"
+            className="pointer-events-auto inline-flex items-center gap-2.5 px-5 py-3 min-h-[48px] rounded-xl bg-[#C84B11] hover:bg-[#A93D0C] text-white text-sm font-semibold shadow-lg transition-colors cursor-pointer"
           >
-            <VolumeX className="w-4 h-4" />
-            Tap to Unmute Audio
+            <VolumeX className="w-5 h-5 shrink-0" />
+            <span>{hasRemoteAudio ? 'Tap to Turn On Voice & Audio' : 'Tap to Unmute Audio'}</span>
           </button>
         </div>
       )}
 
       {/* Bottom-Right Player Actions */}
       <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2">
-        {role === 'viewer' && isLive && remoteStream && !viewerMuted && !needsTapToPlay && (
+        {role === 'viewer' && isLive && remoteStream && !showUnmuteOverlay && (
           <button
             type="button"
-            onClick={onToggleViewerMuted}
+            onClick={() => onSetViewerMuted(true)}
             aria-label="Mute stream audio"
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-[#12100E]/70 hover:bg-[#12100E]/90 text-white backdrop-blur-sm transition-colors cursor-pointer"
           >

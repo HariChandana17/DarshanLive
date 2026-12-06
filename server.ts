@@ -39,6 +39,7 @@ interface RoomState {
   hostId: string | null;
   hostWs: WebSocket | null;
   isLive: boolean;
+  hostMicMuted: boolean;
   startedAt: number | null;
   viewers: Map<string, ViewerEntry>;
   chatHistory: ChatMessage[];
@@ -104,6 +105,7 @@ function getOrCreateRoom(roomId: string): RoomState {
       hostId: null,
       hostWs: null,
       isLive: false,
+      hostMicMuted: false,
       startedAt: null,
       viewers: new Map(),
       chatHistory: [],
@@ -125,6 +127,7 @@ function getPublicRoomSummary(room: RoomState) {
     hostName: room.hostName,
     hostConnected: Boolean(room.hostWs && room.hostWs.readyState === WebSocket.OPEN),
     isLive: room.isLive,
+    hostMicMuted: room.hostMicMuted,
     startedAt: room.startedAt,
     viewerCount: room.viewers.size,
   };
@@ -362,20 +365,24 @@ async function startServer() {
 
       if (msg.type === 'stream:status') {
         if (meta.role !== 'host' || room.hostWs !== ws) return;
-        const nextLive = Boolean(msg.isLive);
+        if (typeof msg.isLive === 'boolean') {
+          const nextLive = msg.isLive;
+          if (nextLive && !room.isLive) {
+            room.startedAt = Date.now();
+          } else if (!nextLive) {
+            room.startedAt = null;
+          }
+          room.isLive = nextLive;
+        }
+        if (typeof msg.micMuted === 'boolean') {
+          room.hostMicMuted = msg.micMuted;
+        }
         const title = sanitizeText(msg.title, 80);
         if (title) room.title = title;
 
-        if (nextLive && !room.isLive) {
-          room.startedAt = Date.now();
-        } else if (!nextLive) {
-          room.startedAt = null;
-        }
-        room.isLive = nextLive;
-
         broadcastRoom(room, { type: 'room:state', state: getPublicRoomSummary(room) });
 
-        if (nextLive) {
+        if (msg.isLive === true) {
           sendJson(room.hostWs, {
             type: 'viewer:sync',
             viewers: Array.from(room.viewers.values()).map((v) => ({ id: v.id, name: v.name })),

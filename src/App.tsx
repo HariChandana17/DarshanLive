@@ -13,6 +13,8 @@ import {
   Users,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { ChatPanel } from './components/ChatPanel';
 import { LandingView } from './components/LandingView';
@@ -205,6 +207,7 @@ export default function App() {
                 role={stream.role}
                 isLive={Boolean(stream.roomState?.isLive)}
                 hostConnected={Boolean(stream.roomState?.hostConnected)}
+                hostMicMuted={Boolean(stream.roomState?.hostMicMuted)}
                 startedAt={stream.roomState?.startedAt ?? null}
                 localStream={stream.localStream}
                 remoteStream={stream.remoteStream}
@@ -212,7 +215,7 @@ export default function App() {
                 facingMode={stream.facingMode}
                 blessings={stream.blessings}
                 viewerMuted={viewerMuted}
-                onToggleViewerMuted={() => setViewerMuted((m) => !m)}
+                onSetViewerMuted={setViewerMuted}
                 onRequestReconnect={stream.requestReconnectVideo}
               />
 
@@ -252,111 +255,155 @@ export default function App() {
 
                 {/* Role-Specific Toolbar */}
                 {stream.role === 'host' ? (
-                  <div className="pt-3 border-t border-[#E7E1D8] flex flex-wrap items-center gap-2.5">
-                    {stream.roomState?.isLive ? (
+                  <div className="pt-3 border-t border-[#E7E1D8] space-y-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {stream.roomState?.isLive ? (
+                        <button
+                          type="button"
+                          onClick={() => void stream.toggleLive(false)}
+                          className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#181512] hover:bg-[#2E2822] text-white text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Radio className="w-4 h-4 text-[#FF7A45]" />
+                          <span>End Live Stream</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void stream.toggleLive(true)}
+                          className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#C84B11] hover:bg-[#A93D0C] text-white text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Radio className="w-4 h-4" />
+                          <span>Go Live Now</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => void stream.toggleLive(false)}
-                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#181512] hover:bg-[#2E2822] text-white text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        onClick={stream.toggleMic}
+                        className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                          stream.micEnabled
+                            ? 'bg-[#FAF8F5] border-[#E7E1D8] text-[#181512] hover:bg-[#F3EFE9]'
+                            : 'bg-red-50 border-red-200 text-red-800'
+                        }`}
                       >
-                        <Radio className="w-4 h-4 text-[#FF7A45]" />
-                        <span>End Live Stream</span>
+                        {stream.micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+                        <span>{stream.micEnabled ? 'Mic On' : 'Mic Muted'}</span>
+                        {stream.micEnabled && (
+                          <span
+                            aria-hidden="true"
+                            className="w-10 h-1.5 rounded-full bg-[#E7E1D8] overflow-hidden inline-block"
+                          >
+                            <span
+                              className="block h-full bg-emerald-600 transition-[width] duration-75"
+                              style={{ width: `${Math.max(8, stream.micLevel)}%` }}
+                            />
+                          </span>
+                        )}
                       </button>
-                    ) : (
+
                       <button
                         type="button"
-                        onClick={() => void stream.toggleLive(true)}
-                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[#C84B11] hover:bg-[#A93D0C] text-white text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        onClick={stream.toggleCamera}
+                        className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                          stream.cameraEnabled
+                            ? 'bg-[#FAF8F5] border-[#E7E1D8] text-[#181512] hover:bg-[#F3EFE9]'
+                            : 'bg-red-50 border-red-200 text-red-800'
+                        }`}
                       >
-                        <Radio className="w-4 h-4" />
-                        <span>Go Live Now</span>
+                        {stream.cameraEnabled ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+                        <span>{stream.cameraEnabled ? 'Camera On' : 'Camera Off'}</span>
                       </button>
-                    )}
 
-                    <button
-                      type="button"
-                      onClick={stream.toggleMic}
-                      className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                        stream.micEnabled
-                          ? 'bg-[#FAF8F5] border-[#E7E1D8] text-[#181512] hover:bg-[#F3EFE9]'
-                          : 'bg-red-50 border-red-200 text-red-800'
-                      }`}
-                    >
-                      {stream.micEnabled ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-                      <span>{stream.micEnabled ? 'Mic On' : 'Mic Muted'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={stream.toggleCamera}
-                      className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                        stream.cameraEnabled
-                          ? 'bg-[#FAF8F5] border-[#E7E1D8] text-[#181512] hover:bg-[#F3EFE9]'
-                          : 'bg-red-50 border-red-200 text-red-800'
-                      }`}
-                    >
-                      {stream.cameraEnabled ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                      <span>{stream.cameraEnabled ? 'Camera On' : 'Camera Off'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void stream.flipCamera()}
-                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <SwitchCamera className="w-4 h-4" />
-                      <span>Flip Camera</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void stream.toggleMusicMode()}
-                      title="Keeps temple bells and chants natural without aggressive voice filtering"
-                      className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                        stream.musicMode
-                          ? 'bg-amber-50 border-amber-200 text-amber-900'
-                          : 'bg-[#FAF8F5] border-[#E7E1D8] text-[#5C5349]'
-                      }`}
-                    >
-                      <Music className="w-4 h-4" />
-                      <span>{stream.musicMode ? 'Chant & Bell Audio' : 'Voice Focus'}</span>
-                    </button>
-
-                    <label className="inline-flex items-center gap-2 min-h-[44px] px-3 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm text-[#181512]">
-                      <span className="text-xs text-[#5C5349]">Quality</span>
-                      <select
-                        aria-label="Stream video quality"
-                        value={stream.videoQuality}
-                        onChange={(e) => void stream.changeQuality(e.target.value as VideoQuality)}
-                        className="bg-transparent text-sm font-medium focus:outline-none cursor-pointer"
+                      <button
+                        type="button"
+                        onClick={() => void stream.flipCamera()}
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        {VIDEO_QUALITY_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                        <SwitchCamera className="w-4 h-4" />
+                        <span>Flip Camera</span>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={handleCopyInvite}
-                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      {copiedInvite ? <Check className="w-4 h-4 text-emerald-700" /> : <Copy className="w-4 h-4" />}
-                      <span>{copiedInvite ? 'Copied Link' : 'Copy Invite Link'}</span>
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => void stream.toggleMusicMode()}
+                        title="Enable Bell & Chant Mode to keep temple bells natural without noise filtering"
+                        className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                          stream.musicMode
+                            ? 'bg-amber-50 border-amber-200 text-amber-900'
+                            : 'bg-[#FAF8F5] border-[#E7E1D8] text-[#5C5349]'
+                        }`}
+                      >
+                        <Music className="w-4 h-4" />
+                        <span>{stream.musicMode ? 'Bell & Chant Mode' : 'Voice Focus'}</span>
+                      </button>
+
+                      <label className="inline-flex items-center gap-2 min-h-[44px] px-3 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm text-[#181512]">
+                        <span className="text-xs text-[#5C5349]">Quality</span>
+                        <select
+                          aria-label="Stream video quality"
+                          value={stream.videoQuality}
+                          onChange={(e) => void stream.changeQuality(e.target.value as VideoQuality)}
+                          className="bg-transparent text-sm font-medium focus:outline-none cursor-pointer"
+                        >
+                          {VIDEO_QUALITY_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      {stream.audioDevices.length > 1 && (
+                        <label className="inline-flex items-center gap-2 min-h-[44px] px-3 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-sm text-[#181512]">
+                          <span className="text-xs text-[#5C5349]">Mic</span>
+                          <select
+                            aria-label="Microphone device"
+                            value={stream.selectedMicId}
+                            onChange={(e) => void stream.changeMicDevice(e.target.value)}
+                            className="bg-transparent text-sm font-medium max-w-[160px] truncate focus:outline-none cursor-pointer"
+                          >
+                            {stream.audioDevices.map((dev) => (
+                              <option key={dev.deviceId} value={dev.deviceId}>
+                                {dev.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleCopyInvite}
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {copiedInvite ? <Check className="w-4 h-4 text-emerald-700" /> : <Copy className="w-4 h-4" />}
+                        <span>{copiedInvite ? 'Copied Link' : 'Copy Invite Link'}</span>
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="pt-3 border-t border-[#E7E1D8] flex flex-wrap items-center justify-between gap-2.5">
                     <div className="flex flex-wrap items-center gap-2.5">
                       <button
                         type="button"
+                        onClick={() => setViewerMuted((m) => !m)}
+                        className={`min-h-[44px] px-4 py-2 rounded-xl border text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                          viewerMuted
+                            ? 'bg-[#C84B11] border-[#C84B11] text-white'
+                            : 'bg-[#FAF8F5] border-[#E7E1D8] text-[#181512] hover:bg-[#F3EFE9]'
+                        }`}
+                      >
+                        {viewerMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                        <span>{viewerMuted ? 'Turn On Sound' : 'Sound On'}</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={stream.requestReconnectVideo}
                         className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
                       >
                         <RefreshCw className="w-4 h-4" />
-                        <span>Refresh Video</span>
+                        <span>Refresh Stream</span>
                       </button>
 
                       <button

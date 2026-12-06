@@ -10,8 +10,14 @@ export interface RoomSummary {
   hostName: string;
   hostConnected: boolean;
   isLive: boolean;
+  hostMicMuted?: boolean;
   startedAt: number | null;
   viewerCount: number;
+}
+
+export interface AudioDeviceOption {
+  deviceId: string;
+  label: string;
 }
 
 export interface ChatMessage {
