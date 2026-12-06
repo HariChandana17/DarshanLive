@@ -7,6 +7,7 @@ interface VideoStageProps {
   isLive: boolean;
   hostConnected: boolean;
   hostMicMuted?: boolean;
+  hostMuteAudioActive?: boolean;
   startedAt: number | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
@@ -48,6 +49,7 @@ export function VideoStage({
   isLive,
   hostConnected,
   hostMicMuted,
+  hostMuteAudioActive,
   startedAt,
   localStream,
   remoteStream,
@@ -241,7 +243,7 @@ export function VideoStage({
         {role === 'viewer' && isLive && hostMicMuted && (
           <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#12100E]/80 backdrop-blur-sm text-amber-200 text-xs font-medium">
             <MicOff className="w-3.5 h-3.5" />
-            <span>Host mic muted</span>
+            <span>{hostMuteAudioActive ? 'Host mic muted · Playing devotional audio' : 'Host mic muted'}</span>
           </div>
         )}
       </div>

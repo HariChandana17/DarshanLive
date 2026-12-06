@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  BellRing,
   Check,
+  Circle,
   Copy,
+  Download,
   LogOut,
   Mic,
   MicOff,
@@ -9,18 +12,22 @@ import {
   Radio,
   RefreshCw,
   Share2,
+  Square,
   SwitchCamera,
+  Upload,
   Users,
   Video,
   VideoOff,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { ChatPanel } from './components/ChatPanel';
 import { LandingView } from './components/LandingView';
 import { VideoStage } from './components/VideoStage';
 import { loadSavedHostPreferences, usePujaStream } from './hooks/usePujaStream';
 import {
+  MuteAudioMode,
   Role,
   RoomSummary,
   VIDEO_QUALITY_OPTIONS,
@@ -28,6 +35,19 @@ import {
   VideoQuality,
   ViewerQuality,
 } from './types';
+
+function formatRecDuration(totalSec: number): string {
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 function readInitialWatchCode(): string {
   if (typeof window === 'undefined') return '';
@@ -42,6 +62,7 @@ export default function App() {
   const [viewerMuted, setViewerMuted] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [confirmEndBeforeLeave, setConfirmEndBeforeLeave] = useState(false);
+  const muteAudioInputRef = useRef<HTMLInputElement>(null);
 
   const stream = usePujaStream({ isInviteLink: Boolean(initialWatchCode) });
 
@@ -228,6 +249,7 @@ export default function App() {
                 isLive={Boolean(stream.roomState?.isLive)}
                 hostConnected={Boolean(stream.roomState?.hostConnected)}
                 hostMicMuted={Boolean(stream.roomState?.hostMicMuted)}
+                hostMuteAudioActive={Boolean(stream.roomState?.hostMuteAudioActive)}
                 startedAt={stream.roomState?.startedAt ?? null}
                 localStream={stream.localStream}
                 remoteStream={stream.remoteStream}
@@ -392,6 +414,31 @@ export default function App() {
                         </label>
                       )}
 
+                      {stream.isRecording ? (
+                        <button
+                          type="button"
+                          onClick={stream.stopRecording}
+                          className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                          <span>Stop & Save</span>
+                          <span aria-hidden="true" className="text-white/50">·</span>
+                          <span className="font-mono tabular-nums text-xs">
+                            {formatRecDuration(stream.recordingElapsedSec)} (Part {stream.recordingPart})
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void stream.startRecording()}
+                          title="Records locally in 30-minute parts without interrupting the live stream"
+                          className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-sm font-medium text-[#181512] inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Circle className="w-3.5 h-3.5 text-rose-600 fill-rose-600" />
+                          <span>Record</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={handleCopyInvite}
@@ -401,6 +448,108 @@ export default function App() {
                         <span>{copiedInvite ? 'Copied Link' : 'Copy Invite Link'}</span>
                       </button>
                     </div>
+
+                    {/* Mute Background Audio Strip */}
+                    <div className="pt-3 border-t border-[#E7E1D8] flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5C5349]">
+                          <BellRing className="w-3.5 h-3.5 text-[#C84B11]" />
+                          When mic is muted:
+                        </span>
+
+                        <select
+                          aria-label="Audio played when microphone is muted"
+                          value={stream.muteAudioMode}
+                          onChange={(e) => stream.changeMuteAudioMode(e.target.value as MuteAudioMode)}
+                          className="min-h-[40px] px-3 rounded-xl bg-[#FAF8F5] border border-[#E7E1D8] text-xs sm:text-sm font-medium text-[#181512] focus:outline-none cursor-pointer"
+                        >
+                          <option value="bell">Temple Bell Chime (Built-in)</option>
+                          {stream.customAudioName && (
+                            <option value="custom">Custom: {stream.customAudioName}</option>
+                          )}
+                          <option value="silent">Stay Silent</option>
+                        </select>
+
+                        <input
+                          ref={muteAudioInputRef}
+                          type="file"
+                          accept="audio/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) {
+                              void stream.selectCustomMuteAudioFile(file);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+
+                        <button
+                          type="button"
+                          onClick={() => muteAudioInputRef.current?.click()}
+                          className="min-h-[40px] px-3 py-1.5 rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-xs sm:text-sm font-medium text-[#181512] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>{stream.customAudioName ? 'Change Audio File' : 'Choose Device Audio'}</span>
+                        </button>
+
+                        {stream.customAudioName && (
+                          <button
+                            type="button"
+                            onClick={() => void stream.removeCustomMuteAudio()}
+                            aria-label="Remove custom mute audio"
+                            title="Remove custom audio file"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#FAF8F5] hover:bg-[#F3EFE9] border border-[#E7E1D8] text-[#5C5349] transition-colors cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      {stream.muteAudioMode !== 'silent' && (
+                        <button
+                          type="button"
+                          onClick={stream.toggleHearMuteAudioLocally}
+                          className={`min-h-[40px] px-3 py-1.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                            stream.hearMuteAudioLocally
+                              ? 'bg-amber-50 border-amber-200 text-amber-900'
+                              : 'bg-[#FAF8F5] border-[#E7E1D8] text-[#5C5349]'
+                          }`}
+                        >
+                          {stream.hearMuteAudioLocally ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                          <span>{stream.hearMuteAudioLocally ? 'Previewing on Speaker' : 'Silent Locally'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Saved 30-minute Recording Downloads */}
+                    {stream.savedRecordings.length > 0 && (
+                      <div className="pt-3 border-t border-[#E7E1D8] space-y-2">
+                        <p className="text-xs font-medium text-[#5C5349]">
+                          Saved Recordings (auto-saves every 30 min)
+                        </p>
+                        <div className="divide-y divide-[#F0EAE1]">
+                          {stream.savedRecordings.map((rec) => (
+                            <div key={rec.id} className="py-2 flex items-center justify-between gap-3">
+                              <div className="min-w-0">
+                                <p className="text-sm font-medium text-[#181512] truncate">{rec.filename}</p>
+                                <p className="text-xs text-[#6B6156] font-mono tabular-nums">
+                                  Part {rec.partNumber} · {formatRecDuration(rec.durationSec)} · {formatFileSize(rec.sizeBytes)}
+                                </p>
+                              </div>
+                              <a
+                                href={rec.url}
+                                download={rec.filename}
+                                className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#181512] hover:bg-[#2E2822] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Download</span>
+                              </a>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="pt-3 border-t border-[#E7E1D8] flex flex-wrap items-center justify-between gap-2.5">

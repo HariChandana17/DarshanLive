@@ -4,13 +4,21 @@ import {
   ChatMessage,
   FloatingBlessing,
   HostPreferences,
+  MuteAudioMode,
   ReactionKind,
   Role,
   RoomSummary,
+  SavedRecording,
   VIDEO_QUALITY_OPTIONS,
   VideoQuality,
   ViewerQuality,
 } from '../types';
+import {
+  clearCustomMuteAudio,
+  loadCustomMuteAudio,
+  saveCustomMuteAudio,
+  triggerTempleBellChime,
+} from '../utils/muteAudioStorage';
 
 export interface JoinParams {
   roomId: string;
@@ -23,6 +31,7 @@ export interface JoinParams {
 }
 
 const PREFS_STORAGE_KEY = 'darshan_host_prefs_v1';
+const RECORD_SEGMENT_MS = 30 * 60 * 1000;
 
 const FALLBACK_ICE: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -46,14 +55,48 @@ function getPreset(q: VideoQuality) {
   return VIDEO_QUALITY_OPTIONS.find((opt) => opt.value === q) ?? VIDEO_QUALITY_OPTIONS[1];
 }
 
+function getSupportedRecordingMimeType(): string {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = [
+    'video/mp4;codecs=avc1,mp4a.40.2',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+  for (const type of candidates) {
+    if (MediaRecorder.isTypeSupported(type)) return type;
+  }
+  return '';
+}
+
+function triggerFileDownload(url: string, filename: string) {
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      document.body.removeChild(a);
+    }, 500);
+  } catch {
+    // User can still download manually from Saved Recordings list
+  }
+}
+
 export function loadSavedHostPreferences(): HostPreferences {
   try {
     const raw = localStorage.getItem(PREFS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<HostPreferences>;
-      const q = parsed.quality === '480p' || parsed.quality === '720p' || parsed.quality === '1080p'
-        ? parsed.quality
-        : '720p';
+      const q =
+        parsed.quality === '480p' || parsed.quality === '720p' || parsed.quality === '1080p'
+          ? parsed.quality
+          : '720p';
       if (parsed.roomId && typeof parsed.roomId === 'string') {
         return {
           roomId: parsed.roomId,
@@ -115,6 +158,15 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
   const [musicMode, setMusicMode] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
 
+  // Mute-audio & recording states
+  const [muteAudioMode, setMuteAudioMode] = useState<MuteAudioMode>('bell');
+  const [customAudioName, setCustomAudioName] = useState<string | null>(null);
+  const [hearMuteAudioLocally, setHearMuteAudioLocally] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingPart, setRecordingPart] = useState(1);
+  const [recordingElapsedSec, setRecordingElapsedSec] = useState(0);
+  const [savedRecordings, setSavedRecordings] = useState<SavedRecording[]>([]);
+
   const wsRef = useRef<WebSocket | null>(null);
   const joinParamsRef = useRef<JoinParams | null>(null);
   const intentionalLeaveRef = useRef(false);
@@ -122,13 +174,38 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
   const reconnectVideoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const iceServersRef = useRef<RTCIceServer[]>(FALLBACK_ICE);
 
-  const localStreamRef = useRef<MediaStream | null>(null);
+  const rawMediaStreamRef = useRef<MediaStream | null>(null);
+  const outgoingStreamRef = useRef<MediaStream | null>(null);
   const hostPeersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const viewerQualityMapRef = useRef<Map<string, ViewerQuality>>(new Map());
   const hostQualityRef = useRef<VideoQuality>(initialPrefs.current.quality);
   const viewerQualityRef = useRef<ViewerQuality>('auto');
   const viewerPeerRef = useRef<RTCPeerConnection | null>(null);
   const pendingCandidatesRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+
+  // Web Audio mixer refs
+  const micEnabledRef = useRef(true);
+  const muteAudioModeRef = useRef<MuteAudioMode>('bell');
+  const hearLocallyRef = useRef(false);
+  const customAudioUrlRef = useRef<string | null>(null);
+  const mixerCtxRef = useRef<AudioContext | null>(null);
+  const mixerDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const micGainRef = useRef<GainNode | null>(null);
+  const muteAudioGainRef = useRef<GainNode | null>(null);
+  const muteAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const muteMediaSrcRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const bellIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const micMeterRafRef = useRef<number>(0);
+  const usingMixedTrackRef = useRef(false);
+
+  // Recorder refs
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const isRecordingRef = useRef(false);
+  const recordingPartRef = useRef(1);
+  const segmentStartedAtRef = useRef<number>(0);
+  const segmentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const elapsedTickRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const savedRecordingsRef = useRef<SavedRecording[]>([]);
 
   useEffect(() => {
     hostQualityRef.current = videoQuality;
@@ -137,6 +214,38 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
   useEffect(() => {
     viewerQualityRef.current = viewerQuality;
   }, [viewerQuality]);
+
+  useEffect(() => {
+    micEnabledRef.current = micEnabled;
+  }, [micEnabled]);
+
+  useEffect(() => {
+    muteAudioModeRef.current = muteAudioMode;
+  }, [muteAudioMode]);
+
+  useEffect(() => {
+    hearLocallyRef.current = hearMuteAudioLocally;
+  }, [hearMuteAudioLocally]);
+
+  useEffect(() => {
+    savedRecordingsRef.current = savedRecordings;
+  }, [savedRecordings]);
+
+  // Restore cached custom mute audio file from IndexedDB
+  useEffect(() => {
+    let active = true;
+    void loadCustomMuteAudio().then((stored) => {
+      if (!active || !stored) return;
+      const url = URL.createObjectURL(stored.blob);
+      customAudioUrlRef.current = url;
+      setCustomAudioName(stored.name);
+      setMuteAudioMode('custom');
+      muteAudioModeRef.current = 'custom';
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     fetch('/api/ice-config')
@@ -151,56 +260,6 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
       });
   }, []);
 
-  // Live host microphone level meter
-  useEffect(() => {
-    if (!localStream || !micEnabled) {
-      setMicLevel(0);
-      return;
-    }
-    const audioTracks = localStream.getAudioTracks();
-    if (audioTracks.length === 0) {
-      setMicLevel(0);
-      return;
-    }
-
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-
-    let rafId = 0;
-    let ctx: AudioContext | null = null;
-    try {
-      ctx = new AudioCtx();
-      const source = ctx.createMediaStreamSource(new MediaStream([audioTracks[0]]));
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-
-      const tick = () => {
-        analyser.getByteFrequencyData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i += 1) {
-          sum += data[i];
-        }
-        const avg = sum / data.length;
-        const normalized = Math.min(100, Math.round((avg / 90) * 100));
-        setMicLevel(normalized);
-        rafId = requestAnimationFrame(tick);
-      };
-      rafId = requestAnimationFrame(tick);
-    } catch {
-      setMicLevel(0);
-    }
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      if (ctx) {
-        void ctx.close().catch(() => undefined);
-      }
-    };
-  }, [localStream, micEnabled]);
-
   const sendWs = useCallback((payload: unknown) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -209,6 +268,234 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     }
     return false;
   }, []);
+
+  const stopBellLoop = useCallback(() => {
+    if (bellIntervalRef.current) {
+      clearInterval(bellIntervalRef.current);
+      bellIntervalRef.current = null;
+    }
+  }, []);
+
+  const stopCustomAudioEl = useCallback(() => {
+    if (muteAudioElRef.current) {
+      muteAudioElRef.current.pause();
+    }
+  }, []);
+
+  const replaceAudioTrackOnPeers = useCallback(async (nextAudioTrack: MediaStreamTrack | null) => {
+    if (!nextAudioTrack) return;
+    const videoTrack = rawMediaStreamRef.current?.getVideoTracks()[0] ?? null;
+    outgoingStreamRef.current = new MediaStream(
+      videoTrack ? [videoTrack, nextAudioTrack] : [nextAudioTrack],
+    );
+    for (const pc of hostPeersRef.current.values()) {
+      for (const transceiver of pc.getTransceivers()) {
+        const kind = transceiver.sender.track?.kind ?? transceiver.receiver.track?.kind;
+        if (kind === 'audio') {
+          await transceiver.sender.replaceTrack(nextAudioTrack);
+        }
+      }
+    }
+  }, []);
+
+  const syncMuteAudioRouting = useCallback(async () => {
+    const ctx = mixerCtxRef.current;
+    const micGain = micGainRef.current;
+    const muteGain = muteAudioGainRef.current;
+    const dest = mixerDestRef.current;
+    if (!ctx || !micGain || !muteGain || !dest) return;
+
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Ignore if not inside user gesture yet
+      }
+    }
+
+    if (ctx.state === 'running' && !usingMixedTrackRef.current) {
+      const mixedTrack = dest.stream.getAudioTracks()[0] ?? null;
+      if (mixedTrack) {
+        usingMixedTrackRef.current = true;
+        await replaceAudioTrackOnPeers(mixedTrack);
+      }
+    }
+
+    const isMicOn = micEnabledRef.current;
+    const mode = muteAudioModeRef.current;
+    const now = ctx.currentTime;
+
+    micGain.gain.setTargetAtTime(isMicOn ? 1 : 0, now, 0.03);
+
+    // Local speaker monitoring toggle
+    try {
+      muteGain.disconnect(ctx.destination);
+    } catch {
+      // Not connected yet
+    }
+    if (hearLocallyRef.current && !isMicOn && mode !== 'silent') {
+      muteGain.connect(ctx.destination);
+    }
+
+    if (!isMicOn && mode !== 'silent') {
+      muteGain.gain.setTargetAtTime(0.65, now, 0.06);
+
+      if (mode === 'custom' && customAudioUrlRef.current) {
+        stopBellLoop();
+        if (!muteAudioElRef.current || muteAudioElRef.current.src !== customAudioUrlRef.current) {
+          if (muteMediaSrcRef.current) {
+            try {
+              muteMediaSrcRef.current.disconnect();
+            } catch {
+              // Ignore
+            }
+            muteMediaSrcRef.current = null;
+          }
+          if (muteAudioElRef.current) {
+            muteAudioElRef.current.pause();
+          }
+          const audioEl = new Audio(customAudioUrlRef.current);
+          audioEl.loop = true;
+          audioEl.preload = 'auto';
+          const srcNode = ctx.createMediaElementSource(audioEl);
+          srcNode.connect(muteGain);
+          muteAudioElRef.current = audioEl;
+          muteMediaSrcRef.current = srcNode;
+        }
+        try {
+          await muteAudioElRef.current.play();
+        } catch {
+          // Fallback to temple bell if custom playback blocked
+          triggerTempleBellChime(ctx, muteGain);
+        }
+      } else {
+        stopCustomAudioEl();
+        if (!bellIntervalRef.current) {
+          triggerTempleBellChime(ctx, muteGain);
+          bellIntervalRef.current = setInterval(() => {
+            if (mixerCtxRef.current && muteAudioGainRef.current && !micEnabledRef.current) {
+              triggerTempleBellChime(mixerCtxRef.current, muteAudioGainRef.current);
+            }
+          }, 4500);
+        }
+      }
+    } else {
+      muteGain.gain.setTargetAtTime(0, now, 0.04);
+      stopCustomAudioEl();
+      stopBellLoop();
+    }
+  }, [replaceAudioTrackOnPeers, stopBellLoop, stopCustomAudioEl]);
+
+  const teardownAudioMixer = useCallback(() => {
+    if (micMeterRafRef.current) {
+      cancelAnimationFrame(micMeterRafRef.current);
+      micMeterRafRef.current = 0;
+    }
+    stopBellLoop();
+    stopCustomAudioEl();
+    if (muteMediaSrcRef.current) {
+      try {
+        muteMediaSrcRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      muteMediaSrcRef.current = null;
+    }
+    muteAudioElRef.current = null;
+    if (mixerCtxRef.current) {
+      void mixerCtxRef.current.close().catch(() => undefined);
+      mixerCtxRef.current = null;
+    }
+    mixerDestRef.current = null;
+    micGainRef.current = null;
+    muteAudioGainRef.current = null;
+    usingMixedTrackRef.current = false;
+  }, [stopBellLoop, stopCustomAudioEl]);
+
+  const setupAudioMixer = useCallback(
+    async (rawStream: MediaStream): Promise<MediaStreamTrack | null> => {
+      teardownAudioMixer();
+      const rawAudioTrack = rawStream.getAudioTracks()[0] ?? null;
+      if (!rawAudioTrack) {
+        setMicLevel(0);
+        return null;
+      }
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) {
+        return rawAudioTrack;
+      }
+
+      try {
+        const ctx = new AudioCtx();
+        mixerCtxRef.current = ctx;
+
+        const dest = ctx.createMediaStreamDestination();
+        mixerDestRef.current = dest;
+
+        const micSource = ctx.createMediaStreamSource(new MediaStream([rawAudioTrack]));
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        micSource.connect(analyser);
+
+        const micGain = ctx.createGain();
+        micGain.gain.value = micEnabledRef.current ? 1 : 0;
+        micSource.connect(micGain);
+        micGain.connect(dest);
+        micGainRef.current = micGain;
+
+        const muteGain = ctx.createGain();
+        muteGain.gain.value = 0;
+        muteGain.connect(dest);
+        muteAudioGainRef.current = muteGain;
+
+        // Live mic level meter loop
+        const meterData = new Uint8Array(analyser.frequencyBinCount);
+        const tickMeter = () => {
+          if (!micEnabledRef.current) {
+            setMicLevel(0);
+          } else {
+            analyser.getByteFrequencyData(meterData);
+            let sum = 0;
+            for (let i = 0; i < meterData.length; i += 1) {
+              sum += meterData[i];
+            }
+            const avg = sum / meterData.length;
+            setMicLevel(Math.min(100, Math.round((avg / 90) * 100)));
+          }
+          micMeterRafRef.current = requestAnimationFrame(tickMeter);
+        };
+        micMeterRafRef.current = requestAnimationFrame(tickMeter);
+
+        if (ctx.state === 'suspended') {
+          try {
+            await ctx.resume();
+          } catch {
+            // Will resume on first user interaction
+          }
+        }
+
+        if (ctx.state === 'running') {
+          usingMixedTrackRef.current = true;
+          void syncMuteAudioRouting();
+          return dest.stream.getAudioTracks()[0] ?? rawAudioTrack;
+        }
+
+        // If still suspended (e.g. auto-rejoin on refresh), use rawAudioTrack until next click wakes AudioContext
+        usingMixedTrackRef.current = false;
+        const wakeOnGesture = () => {
+          void syncMuteAudioRouting();
+        };
+        window.addEventListener('pointerdown', wakeOnGesture, { once: true });
+        return rawAudioTrack;
+      } catch {
+        return rawAudioTrack;
+      }
+    },
+    [syncMuteAudioRouting, teardownAudioMixer],
+  );
 
   const closeAllPeers = useCallback(() => {
     for (const pc of hostPeersRef.current.values()) {
@@ -224,14 +511,16 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
   }, []);
 
   const stopLocalMedia = useCallback(() => {
-    if (localStreamRef.current) {
-      for (const track of localStreamRef.current.getTracks()) {
+    teardownAudioMixer();
+    if (rawMediaStreamRef.current) {
+      for (const track of rawMediaStreamRef.current.getTracks()) {
         track.stop();
       }
-      localStreamRef.current = null;
+      rawMediaStreamRef.current = null;
     }
+    outgoingStreamRef.current = null;
     setLocalStream(null);
-  }, []);
+  }, [teardownAudioMixer]);
 
   const applySenderQuality = useCallback(
     async (pc: RTCPeerConnection, hostQuality: VideoQuality, requestedViewerQuality: ViewerQuality) => {
@@ -260,7 +549,6 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
         params.degradationPreference = 'maintain-resolution';
         await videoSender.setParameters(params);
       } catch {
-        // Fallback without degradationPreference if unsupported by browser
         try {
           const params = videoSender.getParameters();
           if (!params.encodings || params.encodings.length === 0) {
@@ -314,7 +602,7 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
 
       setMediaError(null);
       try {
-        let stream: MediaStream;
+        let rawStream: MediaStream;
         const audioConstraints: MediaTrackConstraints = {
           echoCancellation: true,
           noiseSuppression: !targetChant,
@@ -323,7 +611,7 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
         };
 
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
+          rawStream = await navigator.mediaDevices.getUserMedia({
             video: {
               facingMode: { ideal: targetFacing },
               width: { min: 640, ideal: preset.width },
@@ -333,52 +621,54 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
             audio: audioConstraints,
           });
         } catch {
-          stream = await navigator.mediaDevices.getUserMedia({
+          rawStream = await navigator.mediaDevices.getUserMedia({
             video: true,
             audio: true,
           });
         }
 
-        if (stream.getAudioTracks().length === 0) {
+        if (rawStream.getAudioTracks().length === 0) {
           setMediaError('Camera started, but no microphone was detected. Remote viewers will not hear audio.');
         }
 
-        stream.getVideoTracks().forEach((t) => {
+        rawStream.getVideoTracks().forEach((t) => {
           t.enabled = cameraEnabled;
           if ('contentHint' in t) {
             t.contentHint = 'detail';
           }
         });
-        stream.getAudioTracks().forEach((t) => {
-          t.enabled = micEnabled;
-        });
 
-        const newVideoTrack = stream.getVideoTracks()[0] ?? null;
-        const newAudioTrack = stream.getAudioTracks()[0] ?? null;
+        const outgoingAudioTrack = await setupAudioMixer(rawStream);
+        const videoTrack = rawStream.getVideoTracks()[0] ?? null;
+        const outgoingTracks: MediaStreamTrack[] = [];
+        if (videoTrack) outgoingTracks.push(videoTrack);
+        if (outgoingAudioTrack) outgoingTracks.push(outgoingAudioTrack);
+        const outgoing = new MediaStream(outgoingTracks);
 
         for (const [viewerId, pc] of hostPeersRef.current.entries()) {
           for (const transceiver of pc.getTransceivers()) {
             const kind = transceiver.sender.track?.kind ?? transceiver.receiver.track?.kind;
-            if (kind === 'video' && newVideoTrack) {
-              await transceiver.sender.replaceTrack(newVideoTrack);
-            } else if (kind === 'audio' && newAudioTrack) {
-              await transceiver.sender.replaceTrack(newAudioTrack);
+            if (kind === 'video' && videoTrack) {
+              await transceiver.sender.replaceTrack(videoTrack);
+            } else if (kind === 'audio' && outgoingAudioTrack) {
+              await transceiver.sender.replaceTrack(outgoingAudioTrack);
             }
           }
           const vq = viewerQualityMapRef.current.get(viewerId) ?? 'auto';
           await applySenderQuality(pc, targetQuality, vq);
         }
 
-        if (localStreamRef.current) {
-          for (const oldTrack of localStreamRef.current.getTracks()) {
+        if (rawMediaStreamRef.current) {
+          for (const oldTrack of rawMediaStreamRef.current.getTracks()) {
             oldTrack.stop();
           }
         }
 
-        localStreamRef.current = stream;
-        setLocalStream(stream);
-        void refreshAudioDevices(stream);
-        return stream;
+        rawMediaStreamRef.current = rawStream;
+        outgoingStreamRef.current = outgoing;
+        setLocalStream(rawStream);
+        void refreshAudioDevices(rawStream);
+        return outgoing;
       } catch (err) {
         const msg =
           err instanceof Error && err.name === 'NotAllowedError'
@@ -388,8 +678,138 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
         return null;
       }
     },
-    [applySenderQuality, cameraEnabled, facingMode, micEnabled, musicMode, refreshAudioDevices, selectedMicId],
+    [
+      applySenderQuality,
+      cameraEnabled,
+      facingMode,
+      musicMode,
+      refreshAudioDevices,
+      selectedMicId,
+      setupAudioMixer,
+    ],
   );
+
+  // 30-minute segment recording helpers
+  const startRecorderSegment = useCallback(
+    (partNum: number) => {
+      const videoTrack = rawMediaStreamRef.current?.getVideoTracks()[0] ?? null;
+      const audioTrack =
+        outgoingStreamRef.current?.getAudioTracks()[0] ??
+        rawMediaStreamRef.current?.getAudioTracks()[0] ??
+        null;
+
+      if (!videoTrack && !audioTrack) {
+        setMediaError('Camera preview is not active yet to start recording.');
+        isRecordingRef.current = false;
+        setIsRecording(false);
+        return;
+      }
+
+      const tracks: MediaStreamTrack[] = [];
+      if (videoTrack) tracks.push(videoTrack);
+      if (audioTrack) tracks.push(audioTrack);
+      const recordStream = new MediaStream(tracks);
+
+      const mimeType = getSupportedRecordingMimeType();
+      let recorder: MediaRecorder;
+      try {
+        recorder = mimeType
+          ? new MediaRecorder(recordStream, { mimeType })
+          : new MediaRecorder(recordStream);
+      } catch {
+        recorder = new MediaRecorder(recordStream);
+      }
+
+      const chunks: BlobPart[] = [];
+      const startedMs = Date.now();
+      segmentStartedAtRef.current = startedMs;
+      recordingPartRef.current = partNum;
+      setRecordingPart(partNum);
+      setRecordingElapsedSec(0);
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          chunks.push(e.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const finalType = recorder.mimeType || mimeType || 'video/webm';
+        const blob = new Blob(chunks, { type: finalType });
+        if (blob.size > 0) {
+          const ext = finalType.includes('mp4') ? 'mp4' : 'webm';
+          const roomSlug = (joinParamsRef.current?.roomId || 'puja-stream').replace(/[^a-z0-9-]/gi, '-');
+          const filename = `${roomSlug}-part-${partNum}.${ext}`;
+          const url = URL.createObjectURL(blob);
+          const durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+
+          const entry: SavedRecording = {
+            id: makeId(),
+            partNumber: partNum,
+            filename,
+            url,
+            sizeBytes: blob.size,
+            durationSec,
+            createdAt: Date.now(),
+          };
+          setSavedRecordings((prev) => [...prev, entry]);
+          triggerFileDownload(url, filename);
+        }
+
+        if (isRecordingRef.current) {
+          startRecorderSegment(partNum + 1);
+        }
+      };
+
+      recorderRef.current = recorder;
+      recorder.start(1000);
+
+      if (segmentTimerRef.current) clearTimeout(segmentTimerRef.current);
+      segmentTimerRef.current = setTimeout(() => {
+        if (recorderRef.current && recorderRef.current.state !== 'inactive' && isRecordingRef.current) {
+          recorderRef.current.stop();
+        }
+      }, RECORD_SEGMENT_MS);
+    },
+    [],
+  );
+
+  const startRecording = useCallback(async () => {
+    if (isRecordingRef.current) return;
+    if (mixerCtxRef.current && mixerCtxRef.current.state === 'suspended') {
+      await syncMuteAudioRouting();
+    }
+    isRecordingRef.current = true;
+    setIsRecording(true);
+    const nextPart = savedRecordingsRef.current.length + 1;
+
+    if (elapsedTickRef.current) clearInterval(elapsedTickRef.current);
+    elapsedTickRef.current = setInterval(() => {
+      if (segmentStartedAtRef.current) {
+        setRecordingElapsedSec(Math.max(0, Math.floor((Date.now() - segmentStartedAtRef.current) / 1000)));
+      }
+    }, 1000);
+
+    startRecorderSegment(nextPart);
+  }, [startRecorderSegment, syncMuteAudioRouting]);
+
+  const stopRecording = useCallback(() => {
+    isRecordingRef.current = false;
+    setIsRecording(false);
+    setRecordingElapsedSec(0);
+    if (segmentTimerRef.current) {
+      clearTimeout(segmentTimerRef.current);
+      segmentTimerRef.current = null;
+    }
+    if (elapsedTickRef.current) {
+      clearInterval(elapsedTickRef.current);
+      elapsedTickRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+    recorderRef.current = null;
+  }, []);
 
   const flushPendingCandidates = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
     const queued = pendingCandidatesRef.current.get(peerId);
@@ -406,7 +826,7 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
 
   const createHostOfferForViewer = useCallback(
     async (viewerId: string, requestedQuality?: ViewerQuality) => {
-      const stream = localStreamRef.current;
+      const stream = outgoingStreamRef.current;
       if (!stream) return;
 
       const vq = requestedQuality ?? viewerQualityMapRef.current.get(viewerId) ?? 'auto';
@@ -589,7 +1009,6 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
             setMessages(msg.chatHistory as ChatMessage[]);
           }
 
-          // If host rejoined while room is still live, immediately sync offers to all connected viewers
           if (msg.role === 'host' && nextState?.isLive && Array.isArray(msg.viewers)) {
             for (const v of msg.viewers) {
               if (v && typeof v.id === 'string') {
@@ -784,7 +1203,6 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     [acquireCamera, connectWebSocket],
   );
 
-  // Auto-rejoin host room on browser refresh via HttpOnly signed cookie
   useEffect(() => {
     if (isInviteLink) {
       setRestoringSession(false);
@@ -832,6 +1250,10 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     const wasHost = role === 'host';
     joinParamsRef.current = null;
 
+    if (isRecordingRef.current) {
+      stopRecording();
+    }
+
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -842,7 +1264,7 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     }
 
     if (wasHost) {
-      sendWs({ type: 'stream:status', isLive: false });
+      sendWs({ type: 'stream:status', isLive: false, muteAudioActive: false });
       void fetch('/api/host/session', {
         method: 'DELETE',
         headers: { 'X-Requested-With': 'DarshanLive' },
@@ -856,6 +1278,12 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     }
     closeAllPeers();
     stopLocalMedia();
+
+    for (const rec of savedRecordingsRef.current) {
+      URL.revokeObjectURL(rec.url);
+    }
+    setSavedRecordings([]);
+
     setJoined(false);
     setConnecting(false);
     setWsConnected(false);
@@ -866,13 +1294,16 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     setBlessings([]);
     setError(null);
     setMediaError(null);
-  }, [closeAllPeers, role, sendWs, stopLocalMedia]);
+  }, [closeAllPeers, role, sendWs, stopLocalMedia, stopRecording]);
 
   const toggleLive = useCallback(
     async (nextLive: boolean, customTitle?: string) => {
-      if (nextLive && !localStreamRef.current) {
+      if (nextLive && !outgoingStreamRef.current) {
         const acquired = await acquireCamera();
         if (!acquired) return;
+      }
+      if (nextLive) {
+        await syncMuteAudioRouting();
       }
       if (!nextLive) {
         closeAllPeers();
@@ -880,16 +1311,17 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
       sendWs({
         type: 'stream:status',
         isLive: nextLive,
-        micMuted: !micEnabled,
+        micMuted: !micEnabledRef.current,
+        muteAudioActive: !micEnabledRef.current && muteAudioModeRef.current !== 'silent',
         quality: hostQualityRef.current,
         title: customTitle,
       });
     },
-    [acquireCamera, closeAllPeers, micEnabled, sendWs],
+    [acquireCamera, closeAllPeers, sendWs, syncMuteAudioRouting],
   );
 
   const toggleCamera = useCallback(() => {
-    const stream = localStreamRef.current;
+    const stream = rawMediaStreamRef.current;
     if (!stream) return;
     const next = !cameraEnabled;
     stream.getVideoTracks().forEach((t) => {
@@ -899,18 +1331,75 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
   }, [cameraEnabled]);
 
   const toggleMic = useCallback(() => {
-    const stream = localStreamRef.current;
-    if (!stream) return;
-    const next = !micEnabled;
-    stream.getAudioTracks().forEach((t) => {
-      t.enabled = next;
-    });
+    const next = !micEnabledRef.current;
+    micEnabledRef.current = next;
     setMicEnabled(next);
+
+    const rawAudio = rawMediaStreamRef.current?.getAudioTracks()[0];
+    if (rawAudio && !usingMixedTrackRef.current) {
+      rawAudio.enabled = next;
+    }
+    void syncMuteAudioRouting();
+
     sendWs({
       type: 'stream:status',
       micMuted: !next,
+      muteAudioActive: !next && muteAudioModeRef.current !== 'silent',
     });
-  }, [micEnabled, sendWs]);
+  }, [sendWs, syncMuteAudioRouting]);
+
+  const changeMuteAudioMode = useCallback(
+    (mode: MuteAudioMode) => {
+      muteAudioModeRef.current = mode;
+      setMuteAudioMode(mode);
+      void syncMuteAudioRouting();
+      sendWs({
+        type: 'stream:status',
+        muteAudioActive: !micEnabledRef.current && mode !== 'silent',
+      });
+    },
+    [sendWs, syncMuteAudioRouting],
+  );
+
+  const selectCustomMuteAudioFile = useCallback(
+    async (file: File) => {
+      if (customAudioUrlRef.current) {
+        URL.revokeObjectURL(customAudioUrlRef.current);
+      }
+      const url = URL.createObjectURL(file);
+      customAudioUrlRef.current = url;
+      setCustomAudioName(file.name);
+      muteAudioModeRef.current = 'custom';
+      setMuteAudioMode('custom');
+
+      await saveCustomMuteAudio(file);
+      await syncMuteAudioRouting();
+      sendWs({
+        type: 'stream:status',
+        muteAudioActive: !micEnabledRef.current,
+      });
+    },
+    [sendWs, syncMuteAudioRouting],
+  );
+
+  const removeCustomMuteAudio = useCallback(async () => {
+    if (customAudioUrlRef.current) {
+      URL.revokeObjectURL(customAudioUrlRef.current);
+      customAudioUrlRef.current = null;
+    }
+    setCustomAudioName(null);
+    muteAudioModeRef.current = 'bell';
+    setMuteAudioMode('bell');
+    await clearCustomMuteAudio();
+    await syncMuteAudioRouting();
+  }, [syncMuteAudioRouting]);
+
+  const toggleHearMuteAudioLocally = useCallback(() => {
+    const next = !hearLocallyRef.current;
+    hearLocallyRef.current = next;
+    setHearMuteAudioLocally(next);
+    void syncMuteAudioRouting();
+  }, [syncMuteAudioRouting]);
 
   const changeMicDevice = useCallback(
     async (deviceId: string) => {
@@ -987,7 +1476,6 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
       setReconnectingVideo(false);
     }, 6000);
 
-    // Tear down any stuck peer connection completely
     if (viewerPeerRef.current) {
       viewerPeerRef.current.close();
       viewerPeerRef.current = null;
@@ -1008,6 +1496,12 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
   useEffect(() => {
     return () => {
       intentionalLeaveRef.current = true;
+      isRecordingRef.current = false;
+      if (segmentTimerRef.current) clearTimeout(segmentTimerRef.current);
+      if (elapsedTickRef.current) clearInterval(elapsedTickRef.current);
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        recorderRef.current.stop();
+      }
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (reconnectVideoTimerRef.current) clearTimeout(reconnectVideoTimerRef.current);
       if (wsRef.current) {
@@ -1016,6 +1510,12 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
       }
       closeAllPeers();
       stopLocalMedia();
+      if (customAudioUrlRef.current) {
+        URL.revokeObjectURL(customAudioUrlRef.current);
+      }
+      for (const rec of savedRecordingsRef.current) {
+        URL.revokeObjectURL(rec.url);
+      }
     };
   }, [closeAllPeers, stopLocalMedia]);
 
@@ -1043,11 +1543,24 @@ export function usePujaStream(options?: { isInviteLink?: boolean }) {
     videoQuality,
     viewerQuality,
     musicMode,
+    muteAudioMode,
+    customAudioName,
+    hearMuteAudioLocally,
+    isRecording,
+    recordingPart,
+    recordingElapsedSec,
+    savedRecordings,
     joinRoom,
     leaveRoom,
     toggleLive,
     toggleCamera,
     toggleMic,
+    changeMuteAudioMode,
+    selectCustomMuteAudioFile,
+    removeCustomMuteAudio,
+    toggleHearMuteAudioLocally,
+    startRecording,
+    stopRecording,
     changeMicDevice,
     flipCamera,
     changeQuality,

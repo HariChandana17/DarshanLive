@@ -49,6 +49,7 @@ interface RoomState {
   hostQuality: VideoQuality;
   isLive: boolean;
   hostMicMuted: boolean;
+  hostMuteAudioActive: boolean;
   startedAt: number | null;
   viewers: Map<string, ViewerEntry>;
   chatHistory: ChatMessage[];
@@ -262,6 +263,7 @@ function getOrCreateRoom(roomId: string): RoomState {
       hostQuality: '720p',
       isLive: false,
       hostMicMuted: false,
+      hostMuteAudioActive: false,
       startedAt: null,
       viewers: new Map(),
       chatHistory: [],
@@ -287,6 +289,7 @@ function getPublicRoomSummary(room: RoomState) {
     hostQuality: room.hostQuality,
     isLive: room.isLive,
     hostMicMuted: room.hostMicMuted,
+    hostMuteAudioActive: room.hostMuteAudioActive,
     startedAt: room.startedAt,
     viewerCount: room.viewers.size,
   };
@@ -699,6 +702,9 @@ async function startServer() {
         }
         if (typeof msg.micMuted === 'boolean') {
           room.hostMicMuted = msg.micMuted;
+        }
+        if (typeof msg.muteAudioActive === 'boolean') {
+          room.hostMuteAudioActive = msg.muteAudioActive;
         }
         if (msg.quality) {
           room.hostQuality = sanitizeQuality(msg.quality);

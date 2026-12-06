@@ -4,6 +4,7 @@ export type ReactionKind = 'namaste' | 'diya' | 'flower' | 'heart';
 
 export type VideoQuality = '480p' | '720p' | '1080p';
 export type ViewerQuality = 'auto' | VideoQuality;
+export type MuteAudioMode = 'bell' | 'custom' | 'silent';
 
 export interface RoomSummary {
   roomId: string;
@@ -14,6 +15,7 @@ export interface RoomSummary {
   hostQuality?: VideoQuality;
   isLive: boolean;
   hostMicMuted?: boolean;
+  hostMuteAudioActive?: boolean;
   startedAt: number | null;
   viewerCount: number;
 }
@@ -28,6 +30,16 @@ export interface HostPreferences {
 export interface AudioDeviceOption {
   deviceId: string;
   label: string;
+}
+
+export interface SavedRecording {
+  id: string;
+  partNumber: number;
+  filename: string;
+  url: string;
+  sizeBytes: number;
+  durationSec: number;
+  createdAt: number;
 }
 
 export interface ChatMessage {
